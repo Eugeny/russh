@@ -2802,6 +2802,7 @@ mod tests {
 
     impl crate::server::Handler for ServerSide {
         type Error = crate::Error;
+        type Data = ();
     }
 
     /// Drains `writer` and returns the payloads of its cleartext packets

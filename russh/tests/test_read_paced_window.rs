@@ -22,6 +22,7 @@ struct Server {
 
 impl server::Handler for Server {
     type Error = anyhow::Error;
+    type Data = ();
 
     async fn auth_none(&mut self, _: &str) -> anyhow::Result<Auth> {
         Ok(Auth::Accept)
