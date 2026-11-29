@@ -1921,6 +1921,17 @@ impl Session {
                         debug!("handler.signal {channel_num:?} {signal:?}");
                         handler.signal(channel_num, signal, self).await
                     }
+                    "break" => {
+                        let length_ms = map_err!(u32::decode(r))?;
+                        map_err!(ensure_end(r))?;
+                        if let Some(chan) = self.channels.get(&channel_num) {
+                            chan.send(ChannelMsg::Break { length_ms })
+                                .await
+                                .unwrap_or(())
+                        }
+                        debug!("handler.channel_break {channel_num:?} {length_ms}");
+                        handler.channel_break(channel_num, length_ms, self).await
+                    }
                     x => {
                         warn!("unknown channel request {x}");
                         self.channel_failure(channel_num)?;

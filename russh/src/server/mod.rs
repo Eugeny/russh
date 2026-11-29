@@ -804,6 +804,18 @@ pub trait Handler: Sized {
         async { Ok(()) }
     }
 
+    /// The client asks for a break of `length_ms` milliseconds
+    /// ([RFC 4335](https://tools.ietf.org/html/rfc4335)), usually for a serial console.
+    #[allow(unused_variables)]
+    fn channel_break(
+        &mut self,
+        channel: ChannelId,
+        length_ms: u32,
+        session: &mut Session,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Used for reverse-forwarding ports, see
     /// [RFC4254](https://tools.ietf.org/html/rfc4254#section-7).
     /// If `port` is 0, you should set it to the allocated port number.
