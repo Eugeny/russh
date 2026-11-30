@@ -56,8 +56,7 @@ pub enum ChannelMsg {
     Signal {
         signal: Sig,
     },
-    /// A break of `length_ms` milliseconds ([RFC 4335](https://tools.ietf.org/html/rfc4335)),
-    /// sent by the client; the server passes it on to a serial line or a pseudo terminal.
+    /// (client only)
     Break {
         length_ms: u32,
     },
