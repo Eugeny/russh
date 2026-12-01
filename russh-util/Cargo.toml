@@ -9,6 +9,10 @@ documentation = "https://docs.rs/russh-util"
 homepage = "https://github.com/warp-tech/russh"
 repository = "https://github.com/warp-tech/russh"
 
+[features]
+default = ["rt-multi-thread"]
+rt-multi-thread = ["tokio/rt-multi-thread"]
+
 [dependencies]
 tokio = { workspace = true, features = ["sync", "macros"] }
 
@@ -18,4 +22,4 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4.43"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "rt"] }
+tokio = { workspace = true, features = ["io-util", "rt"] }

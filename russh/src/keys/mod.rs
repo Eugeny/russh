@@ -23,7 +23,7 @@
 //!
 //! const PKCS8_ENCRYPTED: &'static str = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAWQiUHKoocuxfoZ/hF\nYTjkAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ83d1d5/S2wz475uC\nCUrE7QRAvdVpD5e3zKH/MZjilWrMOm6cyI1LKBCssLztPyvOALtroLAPlp7WYWfu\n9Sncmm7u14n2lia7r1r5I3VBsVuH0g==\n-----END ENCRYPTED PRIVATE KEY-----\n";
 //!
-//! #[cfg(unix)]
+//! #[cfg(all(unix, feature = "key-encryption"))]
 //! fn main() {
 //!    env_logger::try_init().unwrap_or(());
 //!    let dir = tempfile::tempdir().unwrap();
@@ -51,7 +51,7 @@
 //!    }).unwrap()
 //! }
 //!
-//! #[cfg(not(unix))]
+//! #[cfg(not(all(unix, feature = "key-encryption")))]
 //! fn main() {}
 //!
 //! ```
@@ -61,6 +61,7 @@ use std::io::Read;
 use std::path::Path;
 use std::string::FromUtf8Error;
 
+#[cfg(feature = "key-encryption")]
 use aes::cipher::inout::PadError;
 use data_encoding::BASE64_MIME;
 use thiserror::Error;
@@ -103,6 +104,7 @@ pub enum Error {
     #[error("Invalid Ed25519 key data")]
     Ed25519KeyError(#[from] ed25519_dalek::SignatureError),
     /// The type of the key is unsupported
+    #[cfg(feature = "ecdsa")]
     #[error("Invalid ECDSA key data")]
     EcdsaKeyError(#[from] p256::elliptic_curve::Error),
     /// The key is encrypted (should supply a password?)
@@ -142,9 +144,11 @@ pub enum Error {
     #[error("Rsa: {0}")]
     Rsa(#[from] rsa::Error),
 
+    #[cfg(feature = "key-encryption")]
     #[error(transparent)]
     Pad(#[from] PadError),
 
+    #[cfg(feature = "key-encryption")]
     #[error(transparent)]
     Unpad(#[from] aes::cipher::block_padding::Error),
 
@@ -159,6 +163,7 @@ pub enum Error {
     Pkcs1(#[from] pkcs1::Error),
     #[error("Pkcs8: {0}")]
     Pkcs8(#[from] ::pkcs8::Error),
+    #[cfg(feature = "ecdsa")]
     #[error("Sec1: {0}")]
     Sec1(#[from] sec1::Error),
 
@@ -287,6 +292,7 @@ mod test {
     use crate::keys::agent::AgentIdentity;
     use crate::keys::key::PublicKeyExt;
 
+    #[cfg(feature = "key-encryption")]
     const ED25519_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jYmMAAAAGYmNyeXB0AAAAGAAAABDLGyfA39
 J2FcJygtYqi5ISAAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIN+Wjn4+4Fcvl2Jl
@@ -297,6 +303,7 @@ e+JpiSq66Z6GIt0801skPh20jxOO3F52SoX1IeO5D5PXfZrfSZlw6S8c7bwyp2FHxDewRx
 -----END OPENSSH PRIVATE KEY-----";
 
     // password is 'test'
+    #[cfg(feature = "key-encryption")]
     const ED25519_AESCTR_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABD1phlku5
 A2G7Q9iP+DcOc9AAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIHeLC1lWiCYrXsf/
@@ -367,12 +374,14 @@ QR+u0AypRPmzHnOPAAAAEXJvb3RAMTQwOTExNTQ5NDBkAQ==
         }
     }
 
+    #[cfg(feature = "key-encryption")]
     #[test]
     fn test_decode_ed25519_secret_key() {
         env_logger::try_init().unwrap_or(());
         decode_secret_key(ED25519_KEY, Some("blabla")).unwrap();
     }
 
+    #[cfg(feature = "key-encryption")]
     #[test]
     fn test_decode_ed25519_aesctr_secret_key() {
         env_logger::try_init().unwrap_or(());
@@ -620,6 +629,7 @@ abw8VeY2goORjpBXsfydBETbgQ==
         test_decode_encode_symmetry(key);
     }
 
+    #[cfg(feature = "ecdsa")]
     #[test]
     fn test_decode_pkcs8_p256_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 256 -m pkcs8 -f $file
@@ -638,6 +648,7 @@ qa92U3p4fkJToKXku5eq/32OBj23YMtz76jO3yfMbtG3l1JWLowPA8tV
         test_decode_encode_symmetry(key);
     }
 
+    #[cfg(feature = "ecdsa")]
     #[test]
     fn test_decode_pkcs8_p384_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 384 -m pkcs8 -f $file
@@ -657,6 +668,7 @@ CI3WfCsQvVjoC7m8qRyxuvR3Rv8gGXR1coQciIoCurLnn9zOFvXCS2Y=
         test_decode_encode_symmetry(key);
     }
 
+    #[cfg(feature = "ecdsa")]
     #[test]
     fn test_decode_pkcs8_p521_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 521 -m pkcs8 -f $file
@@ -678,6 +690,7 @@ Ow==
         test_decode_encode_symmetry(key);
     }
 
+    #[cfg(any(feature = "ecdsa", feature = "rsa"))]
     fn test_decode_encode_symmetry(key: &str) {
         let original_key_bytes = data_encoding::BASE64_MIME
             .decode(
@@ -897,12 +910,12 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
     #[tokio::test]
     #[cfg(unix)]
     async fn test_client_agent_ed25519() {
-        let key = decode_secret_key(ED25519_KEY, Some("blabla")).unwrap();
+        let key = decode_secret_key(RFC8410_ED25519_PRIVATE_ONLY_KEY, None).unwrap();
         test_client_agent(key).await.expect("ssh-agent test failed")
     }
 
     #[tokio::test]
-    #[cfg(all(unix, feature = "rsa"))]
+    #[cfg(all(unix, feature = "rsa", feature = "key-encryption"))]
     async fn test_client_agent_rsa() {
         let key = decode_secret_key(PKCS8_ENCRYPTED, Some("blabla")).unwrap();
         test_client_agent(key).await.expect("ssh-agent test failed")
@@ -997,7 +1010,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
             .await
         });
 
-        let key = decode_secret_key(ED25519_KEY, Some("blabla")).unwrap();
+        let key = decode_secret_key(RFC8410_ED25519_PRIVATE_ONLY_KEY, None).unwrap();
         let stream = tokio::net::UnixStream::connect(&agent_path).await.unwrap();
         let mut client = agent::client::AgentClient::connect(stream);
         let lifetime = || agent::Constraint::KeyLifetime { seconds: 60 };

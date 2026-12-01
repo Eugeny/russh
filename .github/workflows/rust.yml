@@ -30,6 +30,9 @@ jobs:
       - name: Build (no features enabled)
         run: cargo --locked build --verbose
 
+      - name: Build (minimal ring profile)
+        run: cargo --locked build --verbose -p russh --no-default-features --features ring
+
       - name: Build (all features enabled)
         run: cargo --locked build --verbose --all-features
 
@@ -108,6 +111,9 @@ jobs:
       - name: Clippy (no features enabled)
         run: cargo --locked clippy -- -D warnings
 
+      - name: Clippy (minimal ring profile)
+        run: cargo --locked clippy -p russh --no-default-features --features ring -- -D warnings
+
       - name: Clippy (all features enabled)
         run: cargo --locked clippy --all-features -- -D warnings
 
@@ -132,6 +138,13 @@ jobs:
         run: |
           eval `ssh-agent`
           cargo --locked test --verbose
+        env:
+          RUST_BACKTRACE: 1
+
+      - name: Test (minimal ring profile)
+        run: |
+          eval `ssh-agent`
+          cargo --locked test --verbose -p russh --no-default-features --features ring
         env:
           RUST_BACKTRACE: 1
 

@@ -39,9 +39,30 @@ Russh requires exactly one crypto backend. Enable the `aws-lc-rs` or `ring` crat
 # aws-lc-rs (default in most setups)
 russh = { version = "0.63", features = ["aws-lc-rs"] }
 
-# or ring (keep `flate2` and `rsa` when disabling default features)
-russh = { version = "0.63", default-features = false, features = ["ring", "flate2", "rsa"] }
+# or ring (minimal Ed25519 + Curve25519 + ChaCha20-Poly1305 profile)
+russh = { version = "0.63", default-features = false, features = ["ring"] }
 ```
+
+### Algorithm and runtime feature flags
+
+All algorithm, key-encryption, and Tokio multi-thread features below are enabled by default so default builds keep full interoperability. Disabling default features and opting into a backend (`ring` or `aws-lc-rs`) plus only the features you need shrinks the dependency graph and binary size:
+
+| Feature | Default | Enables |
+|---|---|---|
+| `aes-cbc` | yes | `aes{128,192,256}-cbc` ciphers |
+| `aes-ctr` | yes | `aes{128,192,256}-ctr` ciphers |
+| `aes-gcm` | yes | `aes{128,256}-gcm@openssh.com` ciphers |
+| `dh-group` | yes | `diffie-hellman-group*` and DH-GEX key exchanges |
+| `ecdsa` | yes | NIST P-256/P-384/P-521 keys and ECDH key exchanges |
+| `ml-kem` | yes | `mlkem768x25519-sha256` hybrid post-quantum key exchange |
+| `sha1` | yes | SHA-1 MACs, DH-SHA1 key exchanges, and hashed `known_hosts` matching |
+| `key-encryption` | yes | Passphrase-encrypted PKCS#8 / OpenSSH keys and PuTTY PPK decoding |
+| `rt-multi-thread` | yes | Tokio `rt-multi-thread` feature |
+| `rsa` | yes | RSA host and user keys |
+| `flate2` | yes | `zlib` and `zlib@openssh.com` compression |
+| `sntrup` | no | `sntrup761x25519-sha512` hybrid post-quantum key exchange |
+| `des` | no | Legacy `3des-cbc` cipher (implies `aes-cbc`) |
+| `dsa` | no | Legacy DSA keys |
 
 ## Supported algorithms
 
