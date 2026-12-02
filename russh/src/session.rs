@@ -274,6 +274,54 @@ impl<C> CommonSession<C> {
     }
 }
 
+impl ChannelParams {
+    pub(crate) fn debit_receive_window(&mut self, bytes: usize) -> bool {
+        if bytes > self.sender_window_size as usize {
+            return false;
+        }
+        self.sender_window_size -= bytes as u32;
+        true
+    }
+
+    pub(crate) fn refill_receive_window(
+        &mut self,
+        write: &mut Vec<u8>,
+        bytes: usize,
+        target: u32,
+    ) -> Result<bool, crate::Error> {
+        trace!(
+            "refill_receive_window, channel = {}, target = {target}",
+            self.sender_channel
+        );
+        self.debit_receive_window(bytes);
+        if self.sender_window_size < target / 2 {
+            self.send_window_adjust(write, target - self.sender_window_size)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn send_window_adjust(
+        &mut self,
+        write: &mut Vec<u8>,
+        bytes: u32,
+    ) -> Result<(), crate::Error> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let new_size = self.sender_window_size.checked_add(bytes).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "receive window overflow")
+        })?;
+        push_packet!(write, {
+            write.push(msg::CHANNEL_WINDOW_ADJUST);
+            self.recipient_channel.encode(write)?;
+            bytes.encode(write)?;
+        });
+        self.sender_window_size = new_size;
+        Ok(())
+    }
+}
+
 impl Encrypted {
     pub fn byte(&mut self, channel: ChannelId, msg: u8) -> Result<(), crate::Error> {
         if let Some(channel) = self.channels.get(&channel) {
@@ -324,31 +372,10 @@ impl Encrypted {
         data: &[u8],
         target: u32,
     ) -> Result<bool, crate::Error> {
-        if let Some(channel) = self.channels.get_mut(&channel) {
-            trace!(
-                "adjust_window_size, channel = {}, size = {},",
-                channel.sender_channel, target
-            );
-            // Ignore extra data.
-            // https://tools.ietf.org/html/rfc4254#section-5.2
-            if data.len() as u32 <= channel.sender_window_size {
-                channel.sender_window_size -= data.len() as u32;
-            }
-            if channel.sender_window_size < target / 2 {
-                debug!(
-                    "sender_window_size {:?}, target {:?}",
-                    channel.sender_window_size, target
-                );
-                push_packet!(self.write, {
-                    self.write.push(msg::CHANNEL_WINDOW_ADJUST);
-                    channel.recipient_channel.encode(&mut self.write)?;
-                    (target - channel.sender_window_size).encode(&mut self.write)?;
-                });
-                channel.sender_window_size = target;
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let Some(channel) = self.channels.get_mut(&channel) else {
+            return Ok(false);
+        };
+        channel.refill_receive_window(&mut self.write, data.len(), target)
     }
 
     fn flush_channel(
@@ -791,6 +818,7 @@ impl Encrypted {
                     recipient_channel: 0,
                     sender_channel: ChannelId(self.last_channel_id.0),
                     sender_window_size: window_size,
+                    receive_window_mode: Default::default(),
                     recipient_window_size: 0,
                     sender_maximum_packet_size: maxpacket,
                     recipient_maximum_packet_size: 0,
@@ -921,6 +949,7 @@ mod tests {
             sender_channel,
             recipient_window_size: 1024,
             sender_window_size: 1024,
+            receive_window_mode: Default::default(),
             recipient_maximum_packet_size: 1024,
             sender_maximum_packet_size: 1024,
             confirmed: true,
@@ -975,6 +1004,7 @@ mod tests {
             sender_channel,
             recipient_window_size: window_size,
             sender_window_size: 1024,
+            receive_window_mode: Default::default(),
             recipient_maximum_packet_size: 1024,
             sender_maximum_packet_size: 1024,
             confirmed: true,
