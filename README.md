@@ -184,6 +184,8 @@ Exceptions are reviewed and justified manually.
   - Uses `russh::client` for connections, jump hosts, SOCKS/HTTP/command proxies and SFTP.
 - [react-native-ssh](https://github.com/osuki-dev/react-native-ssh) - Native SSH client for React Native and Expo.
   - Uses `russh::client` as the SSH transport implementation behind Nitro Modules bindings.
+- [Termalin](https://termal.in) - Cross-platform SSH client with SFTP, a database client and a built-in MCP server for AI agents (closed source).
+  - Uses `russh::client` and `russh_sftp::client` for terminals, port forwarding and file transfers in its desktop and mobile apps.
 
 ## History
 
