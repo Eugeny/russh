@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 use bytes::Bytes;
 use log::{debug, error, info, trace, warn};
-use ssh_encoding::{Decode, Encode, Reader};
+use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{Algorithm, PublicKey, Signature};
 
 use super::IncomingSshPacket;
@@ -39,11 +39,11 @@ fn verify_hostkeys_proof(
     session_id: &[u8],
     keys: &[PublicKey],
     allowed_algorithms: &[Algorithm],
-    mut r: &[u8],
+    r: &mut Decoder<impl Reader>,
 ) -> Result<(), crate::Error> {
     for key in keys {
-        let signature = Bytes::decode(&mut r)?;
-        let mut signature_reader = &signature[..];
+        let signature = Bytes::decode(r)?;
+        let mut signature_reader = Decoder::new(&signature[..])?;
         let signature = Signature::decode(&mut signature_reader)?;
         ensure_end(&signature_reader)?;
 
@@ -63,7 +63,7 @@ fn verify_hostkeys_proof(
         signature::Verifier::verify(key, &signed, &signature)
             .map_err(|_| crate::Error::WrongServerSig)?;
     }
-    ensure_end(&r)?;
+    ensure_end(r)?;
     Ok(())
 }
 
@@ -101,7 +101,8 @@ impl Session {
                         msg::SERVICE_ACCEPT
                     );
                     match buf.split_first() {
-                        Some((&msg::SERVICE_ACCEPT, mut r)) => {
+                        Some((&msg::SERVICE_ACCEPT, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             if map_err!(Bytes::decode(&mut r))?.as_ref() == b"ssh-userauth" {
                                 map_err!(ensure_end(&r))?;
                                 *accepted = true;
@@ -117,7 +118,8 @@ impl Session {
                                 }
                             }
                         }
-                        Some((&msg::EXT_INFO, mut r)) => {
+                        Some((&msg::EXT_INFO, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             return self.handle_ext_info(&mut r).map_err(Into::into);
                         }
                         other => {
@@ -130,6 +132,7 @@ impl Session {
                     trace!("waiting auth request, {:?}", buf.first(),);
                     match buf.split_first() {
                         Some((&msg::USERAUTH_SUCCESS, r)) => {
+                            let r = map_err!(Decoder::new(r))?;
                             map_err!(ensure_end(&r))?;
                             debug!("userauth_success");
                             // Drop the credential as soon as it is no longer needed.
@@ -143,14 +146,16 @@ impl Session {
                             }
                             return Ok(());
                         }
-                        Some((&msg::USERAUTH_BANNER, mut r)) => {
+                        Some((&msg::USERAUTH_BANNER, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             let banner = map_err!(String::decode(&mut r))?;
                             let _language_tag = map_err!(String::decode(&mut r))?;
                             map_err!(ensure_end(&r))?;
                             client.auth_banner(&banner, self).await?;
                             return Ok(());
                         }
-                        Some((&msg::USERAUTH_FAILURE, mut r)) => {
+                        Some((&msg::USERAUTH_FAILURE, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             debug!("userauth_failure");
 
                             let remaining_methods: MethodSet =
@@ -185,7 +190,8 @@ impl Session {
                                 return Err(crate::Error::NoAuthMethod.into());
                             }
                         }
-                        Some((&msg::USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK, mut r)) => {
+                        Some((&msg::USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             if let Some(auth::CurrentRequest::GssapiWithMic) = auth_request.current
                             {
                                 debug!("userauth_gssapi_response");
@@ -375,7 +381,8 @@ impl Session {
                                 _ => {}
                             }
                         }
-                        Some((&msg::USERAUTH_GSSAPI_TOKEN, mut r)) => {
+                        Some((&msg::USERAUTH_GSSAPI_TOKEN, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             if let Some(auth::CurrentRequest::GssapiWithMic) = auth_request.current
                             {
                                 debug!("userauth_gssapi_token");
@@ -392,7 +399,8 @@ impl Session {
                             }
                             return Err(crate::Error::Inconsistent.into());
                         }
-                        Some((&msg::USERAUTH_GSSAPI_ERROR, mut r)) => {
+                        Some((&msg::USERAUTH_GSSAPI_ERROR, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             if let Some(auth::CurrentRequest::GssapiWithMic) = auth_request.current
                             {
                                 let major_status = map_err!(u32::decode(&mut r))?;
@@ -416,7 +424,8 @@ impl Session {
                             }
                             return Err(crate::Error::Inconsistent.into());
                         }
-                        Some((&msg::USERAUTH_GSSAPI_ERRTOK, mut r)) => {
+                        Some((&msg::USERAUTH_GSSAPI_ERRTOK, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             if let Some(auth::CurrentRequest::GssapiWithMic) = auth_request.current
                             {
                                 let token = map_err!(Bytes::decode(&mut r))?.to_vec();
@@ -431,7 +440,8 @@ impl Session {
                             }
                             return Err(crate::Error::Inconsistent.into());
                         }
-                        Some((&msg::EXT_INFO, mut r)) => {
+                        Some((&msg::EXT_INFO, r)) => {
+                            let mut r = map_err!(Decoder::new(r))?;
                             return self.handle_ext_info(&mut r).map_err(Into::into);
                         }
                         other => {
@@ -451,7 +461,7 @@ impl Session {
         }
     }
 
-    fn handle_ext_info(&mut self, r: &mut impl Reader) -> Result<(), Error> {
+    fn handle_ext_info(&mut self, r: &mut Decoder<impl Reader>) -> Result<(), Error> {
         // RFC 8308 §2.4: a server sends EXT_INFO at most twice per session.
         // Refusing more keeps `received_extensions` bounded.
         self.ext_info_count += 1;
@@ -481,7 +491,7 @@ impl Session {
         Ok(())
     }
 
-    fn handle_server_sig_algs_ext(&mut self, r: &mut impl Reader) -> Result<(), Error> {
+    fn handle_server_sig_algs_ext(&mut self, r: &mut Decoder<impl Reader>) -> Result<(), Error> {
         let algs = NameList::decode(r)?;
         debug!("* server-sig-algs");
         self.server_sig_algs = Some(
@@ -501,7 +511,8 @@ impl Session {
         buf: &[u8],
     ) -> Result<(), H::Error> {
         match buf.split_first() {
-            Some((&msg::CHANNEL_OPEN_CONFIRMATION, mut reader)) => {
+            Some((&msg::CHANNEL_OPEN_CONFIRMATION, reader)) => {
+                let mut reader = map_err!(Decoder::new(reader))?;
                 debug!("channel_open_confirmation");
                 let msg = ChannelOpenConfirmation::parse(&mut reader)?;
                 map_err!(ensure_end(&reader))?;
@@ -543,7 +554,8 @@ impl Session {
                     )
                     .await
             }
-            Some((&msg::CHANNEL_CLOSE, mut r)) => {
+            Some((&msg::CHANNEL_CLOSE, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 debug!("channel_close");
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
@@ -564,7 +576,8 @@ impl Session {
                 self.channels.remove(&channel_num);
                 client.channel_close(channel_num, self).await
             }
-            Some((&msg::CHANNEL_EOF, mut r)) => {
+            Some((&msg::CHANNEL_EOF, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 debug!("channel_eof");
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
@@ -576,7 +589,8 @@ impl Session {
                 }
                 client.channel_eof(channel_num, self).await
             }
-            Some((&msg::CHANNEL_OPEN_FAILURE, mut r)) => {
+            Some((&msg::CHANNEL_OPEN_FAILURE, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 debug!("channel_open_failure");
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 let reason_code = ChannelOpenFailure::from_u32(map_err!(u32::decode(&mut r))?)
@@ -604,7 +618,8 @@ impl Session {
                     .channel_open_failure(channel_num, reason_code, &descr, &language, self)
                     .await
             }
-            Some((&msg::CHANNEL_DATA, mut r)) => {
+            Some((&msg::CHANNEL_DATA, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 trace!("channel_data");
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 let data = map_err!(Bytes::decode(&mut r))?;
@@ -630,7 +645,8 @@ impl Session {
 
                 client.data(channel_num, &data, self).await
             }
-            Some((&msg::CHANNEL_EXTENDED_DATA, mut r)) => {
+            Some((&msg::CHANNEL_EXTENDED_DATA, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 debug!("channel_extended_data");
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 let extended_code = map_err!(u32::decode(&mut r))?;
@@ -664,7 +680,8 @@ impl Session {
                     .extended_data(channel_num, extended_code, &data, self)
                     .await
             }
-            Some((&msg::CHANNEL_REQUEST, mut r)) => {
+            Some((&msg::CHANNEL_REQUEST, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 let req = map_err!(String::decode(&mut r))?;
                 debug!("channel_request: {channel_num:?} {req:?}",);
@@ -756,7 +773,8 @@ impl Session {
                     }
                 }
             }
-            Some((&msg::CHANNEL_WINDOW_ADJUST, mut r)) => {
+            Some((&msg::CHANNEL_WINDOW_ADJUST, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 let amount = map_err!(u32::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
@@ -792,7 +810,8 @@ impl Session {
                 }
                 client.window_adjusted(channel_num, new_size, self).await
             }
-            Some((&msg::GLOBAL_REQUEST, mut r)) => {
+            Some((&msg::GLOBAL_REQUEST, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let req = map_err!(String::decode(&mut r))?;
                 let wants_reply = map_err!(u8::decode(&mut r))?;
                 if let Some(ref mut enc) = self.common.encrypted {
@@ -807,7 +826,7 @@ impl Session {
                         }
                     } else if req == "hostkeys-00@openssh.com" {
                         let mut keys = vec![];
-                        while !r.is_empty() {
+                        while !r.is_finished() {
                             let key_blob = map_err!(Bytes::decode(&mut r))?;
                             match parse_public_key(&key_blob) {
                                 Ok(key) => keys.push(key),
@@ -831,7 +850,8 @@ impl Session {
                 self.common.received_data = false;
                 Ok(())
             }
-            Some((&msg::CHANNEL_SUCCESS, mut r)) => {
+            Some((&msg::CHANNEL_SUCCESS, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
                 if !self.common.is_established_channel(channel_num) {
@@ -842,7 +862,8 @@ impl Session {
                 }
                 client.channel_success(channel_num, self).await
             }
-            Some((&msg::CHANNEL_FAILURE, mut r)) => {
+            Some((&msg::CHANNEL_FAILURE, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
                 if !self.common.is_established_channel(channel_num) {
@@ -853,7 +874,8 @@ impl Session {
                 }
                 client.channel_failure(channel_num, self).await
             }
-            Some((&msg::CHANNEL_OPEN, mut r)) => {
+            Some((&msg::CHANNEL_OPEN, r)) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let msg = OpenChannelMessage::parse(&mut r)?;
 
                 let id = if let Some(ref mut enc) = self.common.encrypted {
@@ -984,7 +1006,8 @@ impl Session {
                 };
                 Ok(())
             }
-            Some((&msg::REQUEST_SUCCESS, mut r)) => {
+            Some((&msg::REQUEST_SUCCESS, payload)) => {
+                let mut r = map_err!(Decoder::new(payload))?;
                 trace!("Global Request Success");
                 match self.open_global_requests.pop_front() {
                     Some(GlobalRequestResponse::Keepalive) => {
@@ -1000,7 +1023,7 @@ impl Session {
                         debug!("no-more-sessions@openssh.com requests success");
                     }
                     Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
-                        let result = if r.is_empty() {
+                        let result = if r.is_finished() {
                             // If a specific port was requested, the reply has no data
                             Some(0)
                         } else {
@@ -1044,7 +1067,7 @@ impl Session {
                                 &enc.session_id,
                                 &keys,
                                 &self.common.config.preferred.key,
-                                r,
+                                &mut r,
                             ),
                             None => Err(crate::Error::Inconsistent),
                         };
@@ -1054,7 +1077,7 @@ impl Session {
                         let _ = return_channel.send(result);
                     }
                     Some(GlobalRequestResponse::Other(return_channel)) => {
-                        let _ = return_channel.send(Some(CryptoVec::from_slice(r)));
+                        let _ = return_channel.send(Some(CryptoVec::from_slice(payload)));
                     }
                     None => {
                         error!("Received global request failure for unknown request!")
@@ -1063,6 +1086,7 @@ impl Session {
                 Ok(())
             }
             Some((&msg::REQUEST_FAILURE, r)) => {
+                let r = map_err!(Decoder::new(r))?;
                 trace!("global request failure");
                 map_err!(ensure_end(&r))?;
                 match self.open_global_requests.pop_front() {
@@ -1193,11 +1217,24 @@ mod tests {
             hash: Some(HashAlg::Sha512),
         }];
         assert!(matches!(
-            verify_hostkeys_proof(b"session", &keys, &sha2_only, &proof),
+            verify_hostkeys_proof(
+                b"session",
+                &keys,
+                &sha2_only,
+                &mut Decoder::new(&proof[..]).unwrap()
+            ),
             Err(crate::Error::WrongServerSig)
         ));
         let with_ssh_rsa = [Algorithm::Rsa { hash: None }];
-        assert!(verify_hostkeys_proof(b"session", &keys, &with_ssh_rsa, &proof).is_ok());
+        assert!(
+            verify_hostkeys_proof(
+                b"session",
+                &keys,
+                &with_ssh_rsa,
+                &mut Decoder::new(&proof[..]).unwrap()
+            )
+            .is_ok()
+        );
     }
 
     fn test_encrypted() -> Encrypted {
@@ -1261,7 +1298,7 @@ mod tests {
 
         let payloads = payloads(&encrypted.write);
         assert_eq!(payloads.len(), 1);
-        let mut r = payloads[0];
+        let mut r = Decoder::new(payloads[0]).unwrap();
         assert_eq!(u8::decode(&mut r).unwrap(), msg::USERAUTH_REQUEST);
         assert_eq!(String::decode(&mut r).unwrap(), "alice");
         assert_eq!(String::decode(&mut r).unwrap(), "ssh-connection");
@@ -1299,7 +1336,7 @@ mod tests {
         let payloads = payloads(&encrypted.write);
         assert_eq!(payloads.len(), 2);
 
-        let mut token = payloads[0];
+        let mut token = Decoder::new(payloads[0]).unwrap();
         assert_eq!(u8::decode(&mut token).unwrap(), msg::USERAUTH_GSSAPI_TOKEN);
         assert_eq!(
             Vec::<u8>::decode(&mut token).unwrap(),
@@ -1307,7 +1344,7 @@ mod tests {
         );
         ensure_end(&token).unwrap();
 
-        let mut mic = payloads[1];
+        let mut mic = Decoder::new(payloads[1]).unwrap();
         assert_eq!(u8::decode(&mut mic).unwrap(), msg::USERAUTH_GSSAPI_MIC);
         assert_eq!(Vec::<u8>::decode(&mut mic).unwrap(), b"mic".to_vec());
         ensure_end(&mic).unwrap();
@@ -1323,7 +1360,7 @@ mod tests {
         let payloads = payloads(&encrypted.write);
         assert_eq!(payloads.len(), 2);
 
-        let mut token = payloads[0];
+        let mut token = Decoder::new(payloads[0]).unwrap();
         assert_eq!(u8::decode(&mut token).unwrap(), msg::USERAUTH_GSSAPI_TOKEN);
         assert_eq!(
             Vec::<u8>::decode(&mut token).unwrap(),
@@ -1331,7 +1368,7 @@ mod tests {
         );
         ensure_end(&token).unwrap();
 
-        let mut complete = payloads[1];
+        let mut complete = Decoder::new(payloads[1]).unwrap();
         assert_eq!(
             u8::decode(&mut complete).unwrap(),
             msg::USERAUTH_GSSAPI_EXCHANGE_COMPLETE
@@ -1346,7 +1383,7 @@ mod tests {
 
         let payloads = payloads(&encrypted.write);
         assert_eq!(payloads.len(), 1);
-        let mut mic = payloads[0];
+        let mut mic = Decoder::new(payloads[0]).unwrap();
         assert_eq!(u8::decode(&mut mic).unwrap(), msg::USERAUTH_GSSAPI_MIC);
         assert_eq!(Vec::<u8>::decode(&mut mic).unwrap(), b"mic".to_vec());
         ensure_end(&mic).unwrap();
@@ -1374,7 +1411,7 @@ mod tests {
     }
 
     fn decode_userauth_certificate_algorithm(
-        mut request: &[u8],
+        mut request: Decoder<&[u8]>,
         expected_has_signature: bool,
     ) -> String {
         assert_eq!(u8::decode(&mut request).unwrap(), msg::USERAUTH_REQUEST);
@@ -1419,7 +1456,10 @@ mod tests {
             let probe_payloads = payloads(&encrypted.write);
             assert_eq!(probe_payloads.len(), 1);
             assert_eq!(
-                decode_userauth_certificate_algorithm(probe_payloads[0], false),
+                decode_userauth_certificate_algorithm(
+                    Decoder::new(probe_payloads[0]).unwrap(),
+                    false
+                ),
                 expected
             );
 
@@ -1432,7 +1472,7 @@ mod tests {
                     &mut signed,
                 )
                 .unwrap();
-            let mut signed_request = signed.as_slice();
+            let mut signed_request = Decoder::new(signed.as_slice()).unwrap();
             assert_eq!(
                 Vec::<u8>::decode(&mut signed_request).unwrap(),
                 b"session-id"
@@ -1454,9 +1494,9 @@ mod tests {
 
         assert!(encrypted.write_auth_request("alice", &method)?);
 
-        let mut packet = encrypted.write.as_slice();
+        let mut packet = Decoder::new(encrypted.write.as_slice())?;
         let packet_len = u32::decode(&mut packet)? as usize;
-        assert_eq!(packet_len, packet.len());
+        assert_eq!(packet_len, packet.remaining_len());
         assert_eq!(u8::decode(&mut packet)?, msg::USERAUTH_REQUEST);
         assert_eq!(String::decode(&mut packet)?, "alice");
         assert_eq!(String::decode(&mut packet)?, "ssh-connection");
@@ -1465,7 +1505,7 @@ mod tests {
         assert_eq!(String::decode(&mut packet)?, "ssh-ed25519");
         assert!(!Bytes::decode(&mut packet)?.is_empty());
         assert!(!Bytes::decode(&mut packet)?.is_empty());
-        assert!(packet.is_empty());
+        assert!(packet.is_finished());
 
         Ok(())
     }

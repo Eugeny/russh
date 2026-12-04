@@ -32,7 +32,9 @@ mod limited_string {
     impl<const N: usize> Decode for LimitedString<N> {
         type Error = ssh_encoding::Error;
 
-        fn decode(reader: &mut impl ssh_encoding::Reader) -> Result<Self, Self::Error> {
+        fn decode(
+            reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>,
+        ) -> Result<Self, Self::Error> {
             reader.read_prefixed(|reader| {
                 let len = reader.remaining_len();
                 if len > N {
@@ -128,7 +130,9 @@ mod name_list {
     }
 
     impl Decode for NameList {
-        fn decode(reader: &mut impl ssh_encoding::Reader) -> Result<Self, ssh_encoding::Error> {
+        fn decode(
+            reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>,
+        ) -> Result<Self, ssh_encoding::Error> {
             let s = LimitedString::<MAX_NAME_LIST_BYTES>::decode(reader)?;
             Self::from_encoded_string(&s)
         }

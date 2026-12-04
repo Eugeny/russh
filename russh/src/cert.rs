@@ -1,7 +1,7 @@
 use ssh_key::{Certificate, HashAlg, PublicKey};
 #[cfg(not(target_arch = "wasm32"))]
 use {
-    crate::helpers::AlgorithmExt, ssh_encoding::Decode, ssh_key::Algorithm,
+    crate::helpers::AlgorithmExt, ssh_encoding::Decode, ssh_encoding::Decoder, ssh_key::Algorithm,
     ssh_key::public::KeyData,
 };
 
@@ -45,7 +45,7 @@ impl PublicKeyOrCertificate {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn decode(pubkey_algo: &str, buf: &[u8]) -> Result<Self, ssh_key::Error> {
         crate::keys::key::check_cert_nesting(buf)?;
-        let mut reader = buf;
+        let mut reader = Decoder::new(buf)?;
         match Algorithm::new_certificate_ext(pubkey_algo) {
             Ok(Algorithm::Other(_)) | Err(ssh_key::Error::Encoding(_)) => {
                 // Did not match a known cert algorithm

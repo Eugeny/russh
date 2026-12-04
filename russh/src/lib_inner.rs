@@ -468,7 +468,9 @@ impl ChannelId {
 impl Decode for ChannelId {
     type Error = ssh_encoding::Error;
 
-    fn decode(reader: &mut impl ssh_encoding::Reader) -> Result<Self, Self::Error> {
+    fn decode(
+        reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>,
+    ) -> Result<Self, Self::Error> {
         Ok(Self(u32::decode(reader)?))
     }
 }
