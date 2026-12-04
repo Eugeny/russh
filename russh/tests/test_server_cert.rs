@@ -162,6 +162,33 @@ async fn test_server_rsa_sha2_512_certificate_auth() {
 }
 
 #[tokio::test]
+async fn test_server_mldsa44_ed25519_certificate_auth() {
+    let _ = env_logger::try_init();
+
+    let ca_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let session = connect_with_cert(
+        Algorithm::MlDsa44Ed25519,
+        Algorithm::MlDsa44Ed25519,
+        now,
+        now + 3600,
+        &ca_key,
+        &ca_key,
+    )
+    .await
+    .unwrap();
+
+    session
+        .disconnect(Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn test_server_infinite_validity_certificate_auth() {
     let _ = env_logger::try_init();
 

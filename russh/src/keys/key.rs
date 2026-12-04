@@ -134,6 +134,7 @@ pub const ALL_KEY_TYPES: &[Algorithm] = &[
         curve: EcdsaCurve::NistP521,
     },
     Algorithm::Ed25519,
+    Algorithm::MlDsa44Ed25519,
     #[cfg(feature = "rsa")]
     Algorithm::Rsa { hash: None },
     #[cfg(feature = "rsa")]

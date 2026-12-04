@@ -236,6 +236,10 @@ impl Preferred {
                 hash: Some(HashAlg::Sha256),
             },
             Algorithm::Rsa { hash: None },
+            // Last, as in OpenSSH 10.6, so a client picks it only when the
+            // server offers none of the above and existing known host
+            // entries keep matching.
+            Algorithm::MlDsa44Ed25519,
         ]),
         cipher: Cow::Borrowed(CIPHER_ORDER),
         mac: Cow::Borrowed(SAFE_HMAC_ORDER),

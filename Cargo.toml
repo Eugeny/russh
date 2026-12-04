@@ -24,6 +24,7 @@ ssh-key = { version = "=0.7.0-rc.13", features = [
     "p384",
     "p521",
     "encryption",
+    "mldsa44-ed25519",
     "ppk",
     "sha1",
 ] }

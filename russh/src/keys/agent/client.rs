@@ -307,7 +307,6 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
                 let comment = String::decode(&mut r)?;
 
                 // Check if blob starts with a certificate algorithm by reading the algorithm string.
-                // Certificate algorithms end with "-cert-v01@openssh.com".
                 // This avoids parsing the blob twice for regular keys.
                 key::check_cert_nesting(&key_blob)?;
                 let identity = if Self::is_certificate_blob(&key_blob) {
@@ -337,7 +336,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
     }
 
     /// Check if a key blob appears to be a certificate by examining the algorithm prefix.
-    /// Certificate algorithms end with "-cert-v01@openssh.com".
+    /// Most certificate algorithms end with "-cert-v01@openssh.com", but
+    /// `ssh-mldsa44-ed25519-cert` does not.
     fn is_certificate_blob(blob: &[u8]) -> bool {
         // The blob starts with a length-prefixed string containing the algorithm name.
         // Read the length (4 bytes, big-endian) and then the algorithm string.
@@ -350,6 +350,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         };
         if let Ok(alg_str) = str::from_utf8(alg_bytes) {
             alg_str.ends_with("-cert-v01@openssh.com")
+                || alg_str == Algorithm::MlDsa44Ed25519.to_certificate_type()
         } else {
             false
         }
@@ -678,6 +679,38 @@ mod tests {
             Box::pin(c.extension(b"x", b""))
         })
         .unwrap();
+    }
+
+    #[test]
+    fn mldsa44_ed25519_certificate_identity_is_listed() {
+        use ssh_encoding::Encode;
+        use ssh_key::certificate::{Builder, CertType};
+        use ssh_key::{Algorithm, PrivateKey};
+
+        use crate::keys::agent::AgentIdentity;
+
+        let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::MlDsa44Ed25519).unwrap();
+        let mut builder =
+            Builder::new_with_random_nonce(&mut rand::rng(), key.public_key().clone(), 0, u64::MAX)
+                .unwrap();
+        builder.cert_type(CertType::User).unwrap();
+        builder.valid_principal("user").unwrap();
+        let cert = builder.sign(&ca).unwrap();
+
+        // Its algorithm name, `ssh-mldsa44-ed25519-cert`, has no
+        // `-cert-v01@openssh.com` suffix.
+        let mut reply = vec![msg::IDENTITIES_ANSWER];
+        1u32.encode(&mut reply).unwrap();
+        cert.to_bytes().unwrap().encode(&mut reply).unwrap();
+        "comment".encode(&mut reply).unwrap();
+        let reply: &'static [u8] = Vec::leak(reply);
+
+        let identities = with_reply(reply, |c| Box::pin(c.request_identities())).unwrap();
+        assert!(matches!(
+            identities.as_slice(),
+            [AgentIdentity::Certificate { certificate, .. }] if certificate == &cert
+        ));
     }
 
     #[test]
