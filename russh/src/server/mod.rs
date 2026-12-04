@@ -1106,10 +1106,12 @@ where
 
     // Reading SSH id and allocating a session.
     let mut stream = SshRead::new(stream);
+    let (grant_sender, grant_receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
     let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
     let handle = server::session::Handle {
         priority_sender,
+        grant_sender,
         sender,
         channel_buffer_size: config.channel_buffer_size,
     };
@@ -1119,6 +1121,7 @@ where
         target_window_size: common.config.window_size,
         common,
         priority_receiver,
+        grant_receiver,
         receiver,
         sender: handle.clone(),
         pending_reads: Vec::new(),
@@ -1274,6 +1277,9 @@ async fn reply<H: Handler + Send>(
                         let mut pending = std::mem::take(&mut session.pending_reads);
                         for p in pending.drain(..) {
                             session.process_packet(handler, &p).await?;
+                            if session.common.disconnected {
+                                break;
+                            }
                         }
                         session.pending_reads = pending;
                         session.pending_len = 0;
