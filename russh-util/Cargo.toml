@@ -1,6 +1,6 @@
 [package]
 name = "russh-util"
-version = "0.52.0"
+version = "0.66.0"
 description = "Runtime abstraction utilities for russh."
 edition = "2024"
 rust-version = "1.89"

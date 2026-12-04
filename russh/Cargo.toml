@@ -1,6 +1,6 @@
 [package]
 name = "russh"
-version = "0.65.4"
+version = "0.66.0"
 description = "A client and server SSH library."
 authors = ["Pierre-Étienne Meunier <pe@pijul.org>"]
 edition = "2024"
@@ -69,17 +69,19 @@ rand.workspace = true
 rand_core = { version = "0.10.0" }
 ring = { version = "0.17.14", optional = true }
 rsa = { version = "0.10", optional = true }
-russh-cryptovec = { version = "0.62.0", path = "../cryptovec", features = [
+russh-cryptovec = { version = "0.66.0", path = "../cryptovec", features = [
     "ssh-encoding",
 ] }
-russh-util = { version = "0.52.0", path = "../russh-util" }
+russh-util = { version = "0.66.0", path = "../russh-util" }
 salsa20 = { version = "0.11.0", optional = true }
 scrypt = { version = "0.12.0", optional = true }
 sec1 = { version = "0.8", features = ["der"], optional = true }
 sha1 = { workspace = true, optional = true }
 sha2.workspace = true
 sha3 = { version = "0.12.0", optional = true }
-sntrup-kem = { version = "=0.1.0-rc.0", features = ["force-scalar"], optional = true }
+sntrup-kem = { version = "=0.1.0-rc.0", features = [
+    "force-scalar",
+], optional = true }
 signature.workspace = true
 spki = "0.8"
 ssh-encoding.workspace = true
@@ -133,7 +135,14 @@ ring = ["dep:ring"]           # Alternative crypto backend.
 serde = ["ssh-key/serde"]
 
 # Algorithms. All but the insecure and pre-release ones are on by default.
-cipher-aes-cbc = ["dep:aes", "dep:cbc", "dep:cipher", "dep:block-padding", "dep:inout", "dep:hmac"]
+cipher-aes-cbc = [
+    "dep:aes",
+    "dep:cbc",
+    "dep:cipher",
+    "dep:block-padding",
+    "dep:inout",
+    "dep:hmac",
+]
 cipher-aes-ctr = ["dep:aes", "dep:ctr", "dep:cipher", "dep:inout", "dep:hmac"]
 cipher-aes-gcm = []
 # Danger: 3DES cipher is insecure.
@@ -166,7 +175,13 @@ key-ecdsa = [
 ]
 key-mldsa = ["ssh-key/mldsa44-ed25519", "ssh-key/mldsa87-p384"]
 # `ssh-key/sha1` for `ssh-rsa` signatures.
-key-rsa = ["dep:rsa", "dep:pkcs1", "dep:crypto-bigint", "ssh-key/rsa", "ssh-key/sha1"]
+key-rsa = [
+    "dep:rsa",
+    "dep:pkcs1",
+    "dep:crypto-bigint",
+    "ssh-key/rsa",
+    "ssh-key/sha1",
+]
 # Danger: DSA algorithm is insecure.
 key-dsa = ["ssh-key/dsa"]
 hash-sha1 = ["dep:sha1", "dep:hmac"]
@@ -201,12 +216,7 @@ sntrup = ["kex-sntrup"]
 _bench = ["dep:criterion"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = [
-    "io-util",
-    "rt",
-    "time",
-    "net",
-] }
+tokio = { workspace = true, features = ["io-util", "rt", "time", "net"] }
 
 [target.'cfg(windows)'.dependencies]
 pageant = { version = "0.2", path = "../pageant" }

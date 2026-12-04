@@ -1,6 +1,6 @@
 [package]
 name = "russh-cryptovec"
-version = "0.62.0"
+version = "0.66.0"
 description = "A vector which zeroes its memory on clears and reallocations."
 authors = ["Pierre-Étienne Meunier <pe@pijul.org>", "Eugeny <e@ajenti.org"]
 edition = "2024"
@@ -31,4 +31,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("motor"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(target_os, values("motor"))',
+] }
