@@ -9,10 +9,6 @@ documentation = "https://docs.rs/russh-util"
 homepage = "https://github.com/warp-tech/russh"
 repository = "https://github.com/warp-tech/russh"
 
-[features]
-default = ["rt-multi-thread"]
-rt-multi-thread = ["tokio/rt-multi-thread"]
-
 [dependencies]
 tokio = { workspace = true, features = ["sync", "macros"] }
 

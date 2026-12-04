@@ -104,7 +104,7 @@ pub enum Error {
     #[error("Invalid Ed25519 key data")]
     Ed25519KeyError(#[from] ed25519_dalek::SignatureError),
     /// The type of the key is unsupported
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     #[error("Invalid ECDSA key data")]
     EcdsaKeyError(#[from] p256::elliptic_curve::Error),
     /// The key is encrypted (should supply a password?)
@@ -140,7 +140,7 @@ pub enum Error {
     #[error(transparent)]
     IO(#[from] std::io::Error),
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[error("Rsa: {0}")]
     Rsa(#[from] rsa::Error),
 
@@ -158,12 +158,12 @@ pub enum Error {
     Der(#[from] der::Error),
     #[error("Spki: {0}")]
     Spki(#[from] spki::Error),
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[error("Pkcs1: {0}")]
     Pkcs1(#[from] pkcs1::Error),
     #[error("Pkcs8: {0}")]
     Pkcs8(#[from] ::pkcs8::Error),
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     #[error("Sec1: {0}")]
     Sec1(#[from] sec1::Error),
 
@@ -284,7 +284,7 @@ fn is_base64_char(c: char) -> bool {
 #[cfg(test)]
 mod test {
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "key-rsa", feature = "key-encryption"))]
     use futures::Future;
 
     use super::*;
@@ -313,7 +313,7 @@ dP3jryYgvsCIBAA5jMWSjrmnOTXhidqcOy4xYCrAttzSnZ/cUadfBenL+DQq6neffw7j8r
 sJWR7W+cGvJ/vLsw==
 -----END OPENSSH PRIVATE KEY-----";
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     const RSA_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAQEAuSvQ9m76zhRB4m0BUKPf17lwccj7KQ1Qtse63AOqP/VYItqEH8un
@@ -424,7 +424,7 @@ Z9w7lshQhqowtrbLDFw4rXAxZuE=
         // We can't encode attributes, skip test_decode_encode_symmetry.
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[test]
     fn test_decode_rsa_secret_key() {
         env_logger::try_init().unwrap_or(());
@@ -557,7 +557,7 @@ Ve0k2ddxoEsSE15H4lgNHM2iuYKzIqZJOReHRCTff6QGgMYPDqDfFfL1Hc1Ntql0pwAAAA
         parse_public_key_base64(key).unwrap();
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[test]
     fn test_nikao() {
         env_logger::try_init().unwrap_or(());
@@ -592,7 +592,7 @@ QaChXiDsryJZwsRnruvMRX9nedtqHrgnIsJLTXjppIhGhq5Kg4RQfOU=
         decode_secret_key(key, None).unwrap();
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[test]
     fn test_decode_pkcs8_rsa_secret_key() {
         // Generated using: ssh-keygen -t rsa -b 1024 -m pkcs8 -f $file
@@ -629,7 +629,7 @@ abw8VeY2goORjpBXsfydBETbgQ==
         test_decode_encode_symmetry(key);
     }
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     #[test]
     fn test_decode_pkcs8_p256_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 256 -m pkcs8 -f $file
@@ -648,7 +648,7 @@ qa92U3p4fkJToKXku5eq/32OBj23YMtz76jO3yfMbtG3l1JWLowPA8tV
         test_decode_encode_symmetry(key);
     }
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     #[test]
     fn test_decode_pkcs8_p384_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 384 -m pkcs8 -f $file
@@ -668,7 +668,7 @@ CI3WfCsQvVjoC7m8qRyxuvR3Rv8gGXR1coQciIoCurLnn9zOFvXCS2Y=
         test_decode_encode_symmetry(key);
     }
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     #[test]
     fn test_decode_pkcs8_p521_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 521 -m pkcs8 -f $file
@@ -690,7 +690,7 @@ Ow==
         test_decode_encode_symmetry(key);
     }
 
-    #[cfg(any(feature = "ecdsa", feature = "rsa"))]
+    #[cfg(any(feature = "key-ecdsa", feature = "key-rsa"))]
     fn test_decode_encode_symmetry(key: &str) {
         let original_key_bytes = data_encoding::BASE64_MIME
             .decode(
@@ -706,7 +706,7 @@ Ow==
         assert_eq!(original_key_bytes, encoded_key_bytes);
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
     #[test]
     fn test_o01eg() {
         env_logger::try_init().unwrap_or(());
@@ -745,7 +745,7 @@ br8gXU8KyiY9sZVbmplRPF+ar462zcI2kt0a18mr0vbrdqp2eMjb37QDbVBJ+rPE
         decode_secret_key(key, Some("12345")).unwrap();
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     pub const PKCS8_RSA: &str = "-----BEGIN RSA PRIVATE KEY-----
 MIIEpAIBAAKCAQEAwBGetHjW+3bDQpVktdemnk7JXgu1NBWUM+ysifYLDBvJ9ttX
 GNZSyQKA4v/dNr0FhAJ8I9BuOTjYCy1YfKylhl5D/DiSSXFPsQzERMmGgAlYvU2U
@@ -775,7 +775,7 @@ xV/JrzLAwPoKk3bkqys3bUmgo6DxVC/6RmMwPQ0rmpw78kOgEej90g==
 -----END RSA PRIVATE KEY-----
 ";
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[test]
     fn test_pkcs8() {
         env_logger::try_init().unwrap_or(());
@@ -783,7 +783,7 @@ xV/JrzLAwPoKk3bkqys3bUmgo6DxVC/6RmMwPQ0rmpw78kOgEej90g==
         decode_secret_key(PKCS8_RSA, Some("blabla")).unwrap();
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
     const PKCS8_ENCRYPTED: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
 MIIFLTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQITo1O0b8YrS0CAggA
 MAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBBtLH4T1KOfo1GGr7salhR8BIIE
@@ -845,7 +845,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
         ssh_key::PublicKey::decode(&key).unwrap();
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
     #[test]
     fn test_pkcs8_encrypted() {
         env_logger::try_init().unwrap_or(());
@@ -915,21 +915,21 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
     }
 
     #[tokio::test]
-    #[cfg(all(unix, feature = "rsa", feature = "key-encryption"))]
+    #[cfg(all(unix, feature = "key-rsa", feature = "key-encryption"))]
     async fn test_client_agent_rsa() {
         let key = decode_secret_key(PKCS8_ENCRYPTED, Some("blabla")).unwrap();
         test_client_agent(key).await.expect("ssh-agent test failed")
     }
 
     #[tokio::test]
-    #[cfg(all(unix, feature = "rsa"))]
+    #[cfg(all(unix, feature = "key-rsa"))]
     async fn test_client_agent_openssh_rsa() {
         let key = decode_secret_key(RSA_KEY, None).unwrap();
         test_client_agent(key).await.expect("ssh-agent test failed")
     }
 
     #[test]
-    #[cfg(all(unix, feature = "rsa"))]
+    #[cfg(all(unix, feature = "key-rsa", feature = "key-encryption"))]
     fn test_agent() {
         env_logger::try_init().unwrap_or(());
         let dir = tempfile::tempdir().unwrap();
@@ -1024,7 +1024,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
     }
 
     #[tokio::test]
-    #[cfg(all(unix, feature = "rsa"))]
+    #[cfg(all(unix, feature = "key-rsa", feature = "key-encryption"))]
     async fn test_agent_sign_honors_rsa_hash_flags() {
         use signature::Verifier;
 
@@ -1455,7 +1455,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
     }
 
     /// Helper to create a test RSA certificate
-    #[cfg(all(unix, feature = "rsa"))]
+    #[cfg(all(unix, feature = "key-rsa"))]
     fn create_test_rsa_cert(ca_key: &PrivateKey, user_key: &PrivateKey) -> ssh_key::Certificate {
         use ssh_key::certificate;
                 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1483,7 +1483,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
     }
 
     #[tokio::test]
-    #[cfg(all(unix, feature = "rsa"))]
+    #[cfg(all(unix, feature = "key-rsa"))]
     async fn test_sign_request_cert_rsa() {
         use crate::keys::agent::client::AgentClient;
                 use std::io::Write;
@@ -1577,7 +1577,7 @@ Cog3JMeTrb3LiPHgN6gU2P30MRp6L1j1J/MtlOAr5rux
     }
 
     #[tokio::test]
-    #[cfg(all(unix, feature = "rsa"))]
+    #[cfg(all(unix, feature = "key-rsa"))]
     async fn test_sign_request_cert_rsa_sha512() {
         use crate::keys::agent::client::AgentClient;
                 use std::io::Write;

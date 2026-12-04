@@ -1183,13 +1183,14 @@ mod tests {
 
     use super::*;
     use crate::compression::{Compression, Decompress};
+    #[cfg(feature = "key-rsa")]
     use crate::helpers::EncodedExt;
     use crate::kex::{KEXES, NONE};
     use crate::keys::PrivateKeyWithHashAlg;
     use crate::session::Exchange;
     use crate::{CryptoVec, MethodKind};
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[test]
     fn hostkeys_proof_rsa_hash_must_be_an_allowed_algorithm() {
         use ssh_key::{HashAlg, PrivateKey};
@@ -1389,6 +1390,7 @@ mod tests {
         ensure_end(&mic).unwrap();
     }
 
+    #[cfg(feature = "key-rsa")]
     fn rsa_user_certificate() -> ssh_key::Certificate {
         let subject =
             ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Rsa { hash: None })
@@ -1410,6 +1412,7 @@ mod tests {
         builder.sign(&ca).unwrap()
     }
 
+    #[cfg(feature = "key-rsa")]
     fn decode_userauth_certificate_algorithm(
         mut request: Decoder<&[u8]>,
         expected_has_signature: bool,
@@ -1428,7 +1431,7 @@ mod tests {
         algorithm
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[test]
     fn rsa_future_certificate_hash_is_encoded_in_probe_and_signed_requests() {
         let certificate = rsa_user_certificate();

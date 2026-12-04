@@ -72,7 +72,7 @@ rsa = { version = "0.10", optional = true }
 russh-cryptovec = { version = "0.62.0", path = "../cryptovec", features = [
     "ssh-encoding",
 ] }
-russh-util = { version = "0.52.0", path = "../russh-util", default-features = false }
+russh-util = { version = "0.52.0", path = "../russh-util" }
 salsa20 = { version = "0.11.0", optional = true }
 scrypt = { version = "0.12.0", optional = true }
 sec1 = { version = "0.8", features = ["der"], optional = true }
@@ -114,36 +114,45 @@ tokio = { workspace = true, features = [
 default = [
     "flate2",
     "aws-lc-rs",
-    "rsa",
-    "aes-cbc",
-    "aes-ctr",
-    "aes-gcm",
-    "dh-group",
-    "ecdsa",
-    "ml-kem",
-    "sha1",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
     "key-encryption",
-    "rt-multi-thread",
+    "hash-sha1",
 ]
 # Crypto backends: enable at least one of `aws-lc-rs` or `ring`.
 aws-lc-rs = ["dep:aws-lc-rs"] # Default crypto backend.
-# Danger: 3DES cipher is insecure.
-des = ["dep:des", "aes-cbc"]
-# Danger: DSA algorithm is insecure.
-dsa = ["ssh-key/dsa"]
-ring = ["dep:ring"]                           # Alternative crypto backend.
-rsa = ["dep:rsa", "dep:pkcs1", "dep:crypto-bigint", "ssh-key/rsa"]
+ring = ["dep:ring"]           # Alternative crypto backend.
 serde = ["ssh-key/serde"]
-# sntrup761x25519-sha512 key exchange. Off by default: `sntrup-kem` is a pre-release.
-sntrup = ["dep:sntrup-kem"]
 
-# Algorithm, key-format, and runtime groups. All are on by default so the
-# out-of-the-box API and algorithm set are unchanged.
-aes-cbc = ["dep:aes", "dep:cbc", "dep:cipher", "dep:block-padding", "dep:inout", "dep:hmac"]
-aes-ctr = ["dep:aes", "dep:ctr", "dep:cipher", "dep:inout", "dep:hmac"]
-aes-gcm = []
-dh-group = ["dep:num-bigint"]
-ecdsa = [
+# Algorithms. All but the insecure and pre-release ones are on by default.
+cipher-aes-cbc = ["dep:aes", "dep:cbc", "dep:cipher", "dep:block-padding", "dep:inout", "dep:hmac"]
+cipher-aes-ctr = ["dep:aes", "dep:ctr", "dep:cipher", "dep:inout", "dep:hmac"]
+cipher-aes-gcm = []
+# Danger: 3DES cipher is insecure.
+cipher-3des = ["dep:des", "cipher-aes-cbc"]
+kex-dh = ["dep:num-bigint"]
+kex-ecdh = ["dep:elliptic-curve", "dep:p256", "dep:p384", "dep:p521"]
+kex-mlkem = ["dep:ml-kem", "dep:module-lattice", "dep:sha3", "dep:keccak"]
+kex-mlkem-nistp = [
+    "dep:ml-kem",
+    "dep:module-lattice",
+    "dep:sha3",
+    "dep:keccak",
+    "dep:elliptic-curve",
+    "dep:p256",
+    "dep:p384",
+]
+# Off by default: `sntrup-kem` is a pre-release.
+kex-sntrup = ["dep:sntrup-kem"]
+key-ecdsa = [
     "dep:crypto-bigint",
     "dep:ecdsa",
     "dep:elliptic-curve",
@@ -155,8 +164,14 @@ ecdsa = [
     "ssh-key/p384",
     "ssh-key/p521",
 ]
-ml-kem = ["dep:ml-kem", "dep:module-lattice", "dep:sha3", "dep:keccak"]
-sha1 = ["dep:sha1", "dep:hmac", "ssh-key/sha1"]
+key-mldsa = ["ssh-key/mldsa44-ed25519", "ssh-key/mldsa87-p384"]
+# `ssh-key/sha1` for `ssh-rsa` signatures.
+key-rsa = ["dep:rsa", "dep:pkcs1", "dep:crypto-bigint", "ssh-key/rsa", "ssh-key/sha1"]
+# Danger: DSA algorithm is insecure.
+key-dsa = ["ssh-key/dsa"]
+hash-sha1 = ["dep:sha1", "dep:hmac"]
+
+# Passphrase-encrypted OpenSSH/PKCS#8 keys and PuTTY PPK files.
 key-encryption = [
     "dep:aes",
     "dep:block-padding",
@@ -176,7 +191,13 @@ key-encryption = [
     "ssh-key/encryption",
     "ssh-key/ppk",
 ]
-rt-multi-thread = ["tokio/rt-multi-thread", "russh-util/rt-multi-thread"]
+
+# Pre-rename aliases.
+des = ["cipher-3des"]
+dsa = ["key-dsa"]
+rsa = ["key-rsa"]
+sntrup = ["kex-sntrup"]
+
 _bench = ["dep:criterion"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

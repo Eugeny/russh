@@ -1,19 +1,19 @@
 use std::convert::{TryFrom, TryInto};
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 use p256::NistP256;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 use p384::NistP384;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 use p521::NistP521;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 use pkcs8::AssociatedOid;
 use pkcs8::{EncodePrivateKey, PrivateKeyInfoRef, SecretDocument};
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 use spki::ObjectIdentifier;
-#[cfg(any(feature = "ecdsa", feature = "key-encryption"))]
+#[cfg(any(feature = "key-ecdsa", feature = "key-encryption"))]
 use ssh_key::PrivateKey;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 use ssh_key::private::EcdsaKeypair;
 use ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey, KeypairData};
 
@@ -42,7 +42,7 @@ pub fn decode_pkcs8(
         doc
     };
 
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     if let Ok(key) = doc.decode_msg::<sec1::EcPrivateKey>() {
         // X9.62 EC private key
         let Some(curve) = key.parameters.and_then(|x| x.named_curve()) else {
@@ -53,7 +53,7 @@ pub fn decode_pkcs8(
     }
 
     // SEC1 key with full domain parameters (not a named curve OID)
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     if let Ok(kp) = explicit_curve_params::decode_sec1_with_full_domain_params(ciphertext) {
         return Ok(PrivateKey::new(KeypairData::Ecdsa(kp), "")?);
     }
@@ -64,7 +64,7 @@ pub fn decode_pkcs8(
 
 fn pkcs8_pki_into_keypair_data(pki: PrivateKeyInfoRef<'_>) -> Result<KeypairData, Error> {
     // Temporary if {} due to multiple const_oid crate versions
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     if pki.algorithm.oid.as_bytes() == pkcs1::ALGORITHM_OID.as_bytes() {
         let sk = &pkcs1::RsaPrivateKeyRef::try_from(pki.private_key)?;
         let pk = rsa::PrivateKey::from_components(
@@ -87,7 +87,7 @@ fn pkcs8_pki_into_keypair_data(pki: PrivateKeyInfoRef<'_>) -> Result<KeypairData
                 private: pk,
             }))
         }
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "key-ecdsa")]
         sec1::ALGORITHM_OID => Ok(KeypairData::Ecdsa(ec_key_data_into_keypair(
             pki.algorithm.parameters_oid()?,
             pki,
@@ -96,7 +96,7 @@ fn pkcs8_pki_into_keypair_data(pki: PrivateKeyInfoRef<'_>) -> Result<KeypairData
     }
 }
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 fn ec_key_data_into_keypair<K, E>(
     curve_oid: ObjectIdentifier,
     private_key: K,
@@ -133,7 +133,7 @@ where
     })
 }
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 mod explicit_curve_params {
     use super::*;
 
@@ -265,13 +265,13 @@ pub fn encode_pkcs8(key: &ssh_key::PrivateKey) -> Result<Vec<u8>, Error> {
             let sk: ed25519_dalek::SigningKey = pair.try_into()?;
             sk.to_pkcs8_der()?.as_bytes().to_vec()
         }
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "key-rsa")]
         ssh_key::private::KeypairData::Rsa(pair) => {
             use rsa::pkcs8::EncodePrivateKey;
             let sk: rsa::PrivateKey = pair.try_into()?;
             sk.to_pkcs8_der()?.as_bytes().to_vec()
         }
-        #[cfg(feature = "ecdsa")]
+        #[cfg(feature = "key-ecdsa")]
         ssh_key::private::KeypairData::Ecdsa(pair) => match pair {
             EcdsaKeypair::NistP256 { private, .. } => {
                 let sk = p256::SecretKey::from_slice(private.as_slice())?;

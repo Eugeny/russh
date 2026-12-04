@@ -1,4 +1,4 @@
-#![cfg(feature = "aes-gcm")]
+#![cfg(feature = "cipher-aes-gcm")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::borrow::Cow;

@@ -1,129 +1,129 @@
 pub mod groups;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use std::marker::PhantomData;
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use byteorder::{BigEndian, ByteOrder};
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use digest::Digest;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use groups::DH;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use log::{error, trace};
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use num_bigint::BigUint;
-#[cfg(all(feature = "dh-group", feature = "sha1"))]
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 use sha1::Sha1;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use sha2::{Sha256, Sha512};
 use ssh_encoding::{Decode, Decoder, Encode, Reader, Writer};
 
-#[cfg(all(feature = "dh-group", feature = "sha1"))]
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 use self::groups::DH_GROUP1;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use self::groups::{
     DhGroup, DH_GROUP14, DH_GROUP15, DH_GROUP16, DH_GROUP17, DH_GROUP18,
 };
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use super::{compute_keys, KexAlgorithm, KexAlgorithmImplementor, KexType, SharedSecret};
 use crate::client::GexParams;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use crate::session::Exchange;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use crate::{cipher, mac, msg, CryptoVec};
 use crate::Error;
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 pub(crate) struct DhGroup15Sha512KexType {}
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl KexType for DhGroup15Sha512KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha512>::new(Some(&DH_GROUP15)).into()
     }
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 pub(crate) struct DhGroup17Sha512KexType {}
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl KexType for DhGroup17Sha512KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha512>::new(Some(&DH_GROUP17)).into()
     }
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 pub(crate) struct DhGroup18Sha512KexType {}
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl KexType for DhGroup18Sha512KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha512>::new(Some(&DH_GROUP18)).into()
     }
 }
 
-#[cfg(all(feature = "dh-group", feature = "sha1"))]
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 pub(crate) struct DhGexSha1KexType {}
 
-#[cfg(all(feature = "dh-group", feature = "sha1"))]
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 impl KexType for DhGexSha1KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha1>::new(None).into()
     }
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 pub(crate) struct DhGexSha256KexType {}
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl KexType for DhGexSha256KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha256>::new(None).into()
     }
 }
 
-#[cfg(all(feature = "dh-group", feature = "sha1"))]
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 pub(crate) struct DhGroup1Sha1KexType {}
 
-#[cfg(all(feature = "dh-group", feature = "sha1"))]
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 impl KexType for DhGroup1Sha1KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha1>::new(Some(&DH_GROUP1)).into()
     }
 }
 
-#[cfg(all(feature = "dh-group", feature = "sha1"))]
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 pub(crate) struct DhGroup14Sha1KexType {}
 
-#[cfg(all(feature = "dh-group", feature = "sha1"))]
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 impl KexType for DhGroup14Sha1KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha1>::new(Some(&DH_GROUP14)).into()
     }
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 pub(crate) struct DhGroup14Sha256KexType {}
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl KexType for DhGroup14Sha256KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha256>::new(Some(&DH_GROUP14)).into()
     }
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 pub(crate) struct DhGroup16Sha512KexType {}
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl KexType for DhGroup16Sha512KexType {
     fn make(&self) -> KexAlgorithm {
         DhGroupKex::<Sha512>::new(Some(&DH_GROUP16)).into()
     }
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 #[doc(hidden)]
 pub(crate) struct DhGroupKex<D: Digest> {
     dh: Option<DH>,
@@ -132,7 +132,7 @@ pub(crate) struct DhGroupKex<D: Digest> {
     _digest: PhantomData<D>,
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl<D: Digest> DhGroupKex<D> {
     pub(crate) fn new(group: Option<&DhGroup>) -> DhGroupKex<D> {
         DhGroupKex {
@@ -144,7 +144,7 @@ impl<D: Digest> DhGroupKex<D> {
     }
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl<D: Digest> std::fmt::Debug for DhGroupKex<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
@@ -154,7 +154,7 @@ impl<D: Digest> std::fmt::Debug for DhGroupKex<D> {
     }
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 pub(crate) fn biguint_to_mpint(biguint: &BigUint) -> Vec<u8> {
     let mut mpint = Vec::new();
     let bytes = biguint.to_bytes_be();
@@ -167,7 +167,7 @@ pub(crate) fn biguint_to_mpint(biguint: &BigUint) -> Vec<u8> {
     mpint
 }
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 impl<D: Digest> KexAlgorithmImplementor for DhGroupKex<D> {
     fn skip_exchange(&self) -> bool {
         false

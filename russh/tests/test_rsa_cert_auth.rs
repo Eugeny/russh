@@ -1,4 +1,4 @@
-#![cfg(all(feature = "rsa", not(target_arch = "wasm32")))]
+#![cfg(all(feature = "key-rsa", not(target_arch = "wasm32")))]
 //! The certificate type in an RSA certificate auth request must match the
 //! signature hash
 use std::sync::Arc;

@@ -550,7 +550,7 @@ mod negotiated_host_key_algorithm_tests {
         }
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[test]
     fn rejects_an_rsa_signature_with_another_hash() {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Rsa { hash: None }).unwrap();

@@ -1,17 +1,17 @@
 use core::fmt;
 use std::cell::RefCell;
 
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use client::GexParams;
 use log::debug;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use num_bigint::BigUint;
 use ssh_encoding::{Decoder, Encode};
 use ssh_key::Algorithm;
 
 use super::*;
 use crate::helpers::sign_with_hash_alg;
-#[cfg(feature = "dh-group")]
+#[cfg(feature = "kex-dh")]
 use crate::kex::dh::biguint_to_mpint;
 use crate::kex::{KEXES, KexAlgorithm, KexAlgorithmImplementor, KexCause};
 use crate::keys::key::PrivateKeyWithHashAlg;
@@ -27,7 +27,7 @@ thread_local! {
 #[allow(clippy::large_enum_variant)]
 enum ServerKexState {
     Created,
-    #[cfg(feature = "dh-group")]
+    #[cfg(feature = "kex-dh")]
     WaitingForGexRequest {
         names: Names,
         kex: KexAlgorithm,
@@ -57,7 +57,7 @@ impl Debug for ServerKex {
             ServerKexState::Created => {
                 s.field("state", &"created");
             }
-            #[cfg(feature = "dh-group")]
+            #[cfg(feature = "kex-dh")]
             ServerKexState::WaitingForGexRequest { .. } => {
                 s.field("state", &"waiting for GEX request");
             }
@@ -96,7 +96,7 @@ impl ServerKex {
     pub fn strict_kex(&self) -> bool {
         match self.state {
             ServerKexState::Created => false,
-            #[cfg(feature = "dh-group")]
+            #[cfg(feature = "kex-dh")]
             ServerKexState::WaitingForGexRequest { ref names, .. } => names.strict_kex(),
             ServerKexState::WaitingForDhInit { ref names, .. } => names.strict_kex(),
             ServerKexState::WaitingForNewKeys { ref newkeys } => newkeys.names.strict_kex(),
@@ -109,7 +109,7 @@ impl ServerKex {
     pub fn guess_ignored(&self) -> bool {
         match self.state {
             ServerKexState::Created => false,
-            #[cfg(feature = "dh-group")]
+            #[cfg(feature = "kex-dh")]
             ServerKexState::WaitingForGexRequest { ref names, .. } => names.guessed_ignored,
             ServerKexState::WaitingForDhInit { ref names, .. } => names.guessed_ignored,
             ServerKexState::WaitingForNewKeys { ref newkeys } => newkeys.names.guessed_ignored,
@@ -128,7 +128,7 @@ impl ServerKex {
         input: Option<&mut IncomingSshPacket>,
         output: &mut PacketWriter,
         // Only the DH-GEX branch consults the handler.
-        #[cfg_attr(not(feature = "dh-group"), allow(unused_variables))] handler: &mut H,
+        #[cfg_attr(not(feature = "kex-dh"), allow(unused_variables))] handler: &mut H,
     ) -> Result<KexProgress<Self>, H::Error> {
         match self.state {
             ServerKexState::Created => {
@@ -187,15 +187,15 @@ impl ServerKex {
                     });
                 }
 
-                // Without the `dh-group` feature no kex algorithm is DH-GEX,
+                // Without the `kex-dh` feature no kex algorithm is DH-GEX,
                 // so the GEX request state is unreachable and compiled out.
-                #[cfg(feature = "dh-group")]
+                #[cfg(feature = "kex-dh")]
                 if kex.is_dh_gex() {
                     self.state = ServerKexState::WaitingForGexRequest { names, kex };
                 } else {
                     self.state = ServerKexState::WaitingForDhInit { names, kex };
                 }
-                #[cfg(not(feature = "dh-group"))]
+                #[cfg(not(feature = "kex-dh"))]
                 {
                     self.state = ServerKexState::WaitingForDhInit { names, kex };
                 }
@@ -205,7 +205,7 @@ impl ServerKex {
                     reset_seqn: false,
                 })
             }
-            #[cfg(feature = "dh-group")]
+            #[cfg(feature = "kex-dh")]
             ServerKexState::WaitingForGexRequest { names, mut kex } => {
                 let Some(input) = input else {
                     return Err(Error::KexInit)?;

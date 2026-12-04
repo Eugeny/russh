@@ -15,7 +15,7 @@ use rand::rng;
 //
 use ssh_encoding::{Decode, Decoder};
 use ssh_key::public::KeyData;
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 use ssh_key::EcdsaCurve;
 use ssh_key::{Algorithm, PublicKey};
 
@@ -125,35 +125,37 @@ mod private_key_with_hash_alg {
 pub use private_key_with_hash_alg::PrivateKeyWithHashAlg;
 
 pub const ALL_KEY_TYPES: &[Algorithm] = &[
-    #[cfg(feature = "dsa")]
+    #[cfg(feature = "key-dsa")]
     Algorithm::Dsa,
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
     },
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP384,
     },
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP521,
     },
     Algorithm::Ed25519,
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     Algorithm::Rsa { hash: None },
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     Algorithm::Rsa {
         hash: Some(ssh_key::HashAlg::Sha256),
     },
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     Algorithm::Rsa {
         hash: Some(ssh_key::HashAlg::Sha512),
     },
-    #[cfg(feature = "ecdsa")]
+    #[cfg(feature = "key-ecdsa")]
     Algorithm::SkEcdsaSha2NistP256,
     Algorithm::SkEd25519,
+    #[cfg(feature = "key-mldsa")]
     Algorithm::MlDsa44Ed25519,
+    #[cfg(feature = "key-mldsa")]
     Algorithm::MlDsa87P384,
 ];
 
@@ -163,7 +165,7 @@ mod test {
     fn all_key_types_lists_dsa_only_with_feature() {
         assert_eq!(
             super::ALL_KEY_TYPES.contains(&ssh_key::Algorithm::Dsa),
-            cfg!(feature = "dsa")
+            cfg!(feature = "key-dsa")
         );
     }
 

@@ -1,4 +1,4 @@
-#[cfg(any(feature = "ecdsa", feature = "key-encryption"))]
+#[cfg(any(feature = "key-ecdsa", feature = "key-encryption"))]
 use ssh_key::Algorithm;
 #[cfg(feature = "key-encryption")]
 use ssh_key::PrivateKey;
@@ -6,10 +6,10 @@ use ssh_key::PrivateKey;
 #[cfg(feature = "key-encryption")]
 use crate::keys::pkcs8::{decode_pkcs8, encode_pkcs8_encrypted};
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 use super::decode_secret_key;
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 #[test]
 fn test_ec_private_key() {
     let key = r#"-----BEGIN EC PRIVATE KEY-----
@@ -32,7 +32,7 @@ fn test_pkcs8_roundtrip() {
     assert_eq!(decrypted, original_key);
 }
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 #[test]
 fn test_ec_private_key_with_full_domain_params() {
     // This key uses full EC domain parameters instead of a named curve OID.
@@ -56,7 +56,7 @@ b6KBhA+L9No0qBbsdpwaMewJChyf5AIft0Un3A==\n\
     });
 }
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 #[test]
 fn test_ec_p521_private_key_with_full_domain_params() {
     // P-521 key with full EC domain parameters (not named curve OID).
@@ -86,7 +86,7 @@ Aak=\n\
     });
 }
 
-#[cfg(feature = "ecdsa")]
+#[cfg(feature = "key-ecdsa")]
 #[test]
 fn test_ec_malformed_der_returns_error() {
     // Completely invalid data — not valid SEC1 or PKCS#8

@@ -1,4 +1,4 @@
-#![cfg(feature = "ml-kem")]
+#![cfg(feature = "kex-mlkem")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Integration tests for ML-KEM hybrid key exchange

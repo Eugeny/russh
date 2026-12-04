@@ -4,12 +4,12 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::env;
 
-#[cfg(feature = "sha1")]
+#[cfg(feature = "hash-sha1")]
 use data_encoding::BASE64_MIME;
-#[cfg(feature = "sha1")]
+#[cfg(feature = "hash-sha1")]
 use hmac::{Hmac, KeyInit, Mac};
 use log::debug;
-#[cfg(feature = "sha1")]
+#[cfg(feature = "hash-sha1")]
 use sha1::Sha1;
 
 use crate::keys::Error;
@@ -112,7 +112,7 @@ pub fn known_host_keys_path<P: AsRef<Path>>(
 fn match_hostname(host: &str, pattern: &str) -> bool {
     for entry in pattern.split(',') {
         if entry.starts_with("|1|") {
-            #[cfg(feature = "sha1")]
+            #[cfg(feature = "hash-sha1")]
             {
                 let mut parts = entry.split('|').skip(2);
                 let Some(Ok(salt)) = parts.next().map(|p| BASE64_MIME.decode(p.as_bytes())) else {
@@ -209,7 +209,7 @@ mod test {
         assert!(check_known_hosts_path(host, port, &hostkey, &path).unwrap());
 
         // Valid key, hashed.
-        #[cfg(feature = "sha1")]
+        #[cfg(feature = "hash-sha1")]
         {
             let host = "example.com";
             let port = 22;

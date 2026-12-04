@@ -10,7 +10,7 @@ pub fn bench(c: &mut Criterion) {
 
     const BENCHED_CIPHERS: &[super::Name] = &[
         super::CHACHA20_POLY1305,
-        #[cfg(feature = "aes-gcm")]
+        #[cfg(feature = "cipher-aes-gcm")]
         super::AES_256_GCM,
     ];
 
