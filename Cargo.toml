@@ -17,9 +17,11 @@ rand = { version = "0.10", features = ["thread_rng"] }
 sha1 = { version = "0.11", features = ["oid"] }
 sha2 = { version = "0.11", features = ["oid"] }
 signature = "3"
-ssh-encoding = { version = "0.3", features = ["bytes"] }
-ssh-key = { version = "=0.7.0-rc.12", features = [
+ssh-encoding = { version = "=0.4.0-rc.2", features = ["bytes"] }
+ssh-key = { version = "=0.7.0-rc.13", features = [
     "ed25519",
+    "mldsa44-ed25519",
+    "mldsa87-p384",
     "p256",
     "p384",
     "p521",

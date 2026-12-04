@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use bytes::Bytes;
 use log::debug;
 use rand_core::Rng;
-use ssh_encoding::{Decode, Encode};
+use ssh_encoding::{Decode, Decoder, Encode};
 use ssh_key::{Algorithm, Certificate, EcdsaCurve, HashAlg, PrivateKey};
 
 use crate::cipher::CIPHERS;
@@ -236,6 +236,8 @@ impl Preferred {
                 hash: Some(HashAlg::Sha256),
             },
             Algorithm::Rsa { hash: None },
+            Algorithm::MlDsa44Ed25519,
+            Algorithm::MlDsa87P384,
         ]),
         cipher: Cow::Borrowed(CIPHER_ORDER),
         mac: Cow::Borrowed(SAFE_HMAC_ORDER),
@@ -276,9 +278,7 @@ pub(crate) trait Select {
         available_certificates: Option<&[Certificate]>,
         cause: &KexCause,
     ) -> Result<Names, Error> {
-        let &Some(mut r) = &buffer.get(17..) else {
-            return Err(Error::Inconsistent);
-        };
+        let mut r = Decoder::new(buffer.get(17..).ok_or(Error::Inconsistent)?)?;
 
         // Key exchange
 

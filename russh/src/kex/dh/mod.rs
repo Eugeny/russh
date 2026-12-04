@@ -8,7 +8,7 @@ use log::{error, trace};
 use num_bigint::BigUint;
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
-use ssh_encoding::{Decode, Encode, Reader, Writer};
+use ssh_encoding::{Decode, Decoder, Encode, Reader, Writer};
 
 use self::groups::{
     DhGroup, DH_GROUP1, DH_GROUP14, DH_GROUP15, DH_GROUP16, DH_GROUP17, DH_GROUP18,
@@ -345,7 +345,7 @@ impl Encode for GexParams {
 }
 
 impl Decode for GexParams {
-    fn decode(reader: &mut impl Reader) -> Result<Self, Error> {
+    fn decode(reader: &mut Decoder<impl Reader>) -> Result<Self, Error> {
         let min_group_size = u32::decode(reader)? as usize;
         let preferred_group_size = u32::decode(reader)? as usize;
         let max_group_size = u32::decode(reader)? as usize;

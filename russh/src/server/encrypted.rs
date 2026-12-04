@@ -23,7 +23,7 @@ use cert::PublicKeyOrCertificate;
 use log::{debug, error, info, trace, warn};
 use msg;
 use signature::Verifier;
-use ssh_encoding::{Decode, Encode, Reader};
+use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{PublicKey, Signature};
 use tokio::time::Instant;
 
@@ -89,8 +89,9 @@ impl Session {
         match (&mut enc.state, buf.split_first()) {
             (
                 EncryptedState::WaitingAuthServiceRequest { accepted, .. },
-                Some((&msg::SERVICE_REQUEST, mut r)),
+                Some((&msg::SERVICE_REQUEST, r)),
             ) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let request = map_err!(String::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
                 debug!("request: {request:?}");
@@ -104,7 +105,8 @@ impl Session {
                 }
                 Ok(())
             }
-            (EncryptedState::WaitingAuthRequest(_), Some((&msg::USERAUTH_REQUEST, mut r))) => {
+            (EncryptedState::WaitingAuthRequest(_), Some((&msg::USERAUTH_REQUEST, r))) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 enc.server_read_auth_request(
                     rejection_wait_until,
                     initial_none_rejection_wait_until,
@@ -123,10 +125,8 @@ impl Session {
                 }
                 Ok(())
             }
-            (
-                EncryptedState::WaitingAuthRequest(auth),
-                Some((&msg::USERAUTH_INFO_RESPONSE, mut r)),
-            ) => {
+            (EncryptedState::WaitingAuthRequest(auth), Some((&msg::USERAUTH_INFO_RESPONSE, r))) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 let resp = read_userauth_info_response(
                     rejection_wait_until,
                     handler,
@@ -146,7 +146,8 @@ impl Session {
                     Ok(())
                 }
             }
-            (EncryptedState::InitCompression, Some((msg, mut r))) => {
+            (EncryptedState::InitCompression, Some((msg, r))) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 if enc.server_compression.is_deferred() {
                     enc.server_compression
                         .init_compress(self.common.packet_writer.compress());
@@ -154,7 +155,8 @@ impl Session {
                 enc.state = EncryptedState::Authenticated;
                 self.server_read_authenticated(handler, *msg, &mut r).await
             }
-            (EncryptedState::Authenticated, Some((msg, mut r))) => {
+            (EncryptedState::Authenticated, Some((msg, r))) => {
+                let mut r = map_err!(Decoder::new(r))?;
                 self.server_read_authenticated(handler, *msg, &mut r).await
             }
             _ => Ok(()),
@@ -981,7 +983,7 @@ impl Encrypted {
         initial_auth_until: Instant,
         handler: &mut H,
         original_packet: &[u8],
-        r: &mut &[u8],
+        r: &mut Decoder<&[u8]>,
         auth_user: &mut String,
     ) -> Result<(), H::Error> {
         // https://tools.ietf.org/html/rfc4252#section-5
@@ -1163,7 +1165,7 @@ impl Encrypted {
         original_packet: &[u8],
         auth_user: &mut String,
         user: &str,
-        r: &mut &[u8],
+        r: &mut Decoder<&[u8]>,
     ) -> Result<(), H::Error> {
         let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state {
             a
@@ -1225,14 +1227,12 @@ impl Encrypted {
                 };
 
                 if is_real != 0 {
-                    // SAFETY: both original_packet and pos0 are coming
-                    // from the same allocation (pos0 is derived from
-                    // a slice of the original_packet)
+                    // `r` decodes the tail of `original_packet`, so the
+                    // signed prefix is everything it has consumed so far.
                     let sig_init_buffer = {
-                        let pos0 = r.as_ptr();
-                        let init_len = unsafe { pos0.offset_from(original_packet.as_ptr()) };
+                        let init_len = original_packet.len() - r.remaining_len();
                         #[allow(clippy::indexing_slicing)] // length checked
-                        &original_packet[0..init_len as usize]
+                        &original_packet[0..init_len]
                     };
 
                     let accepted_probe_matches = if let Some(CurrentRequest::PublicKey {
@@ -1250,7 +1250,8 @@ impl Encrypted {
 
                     let encoded_signature = map_err!(Vec::<u8>::decode(r))?;
 
-                    let mut signature_reader = encoded_signature.as_slice();
+                    let mut signature_reader =
+                        map_err!(Decoder::new(encoded_signature.as_slice()))?;
                     let sig = map_err!(Signature::decode(&mut signature_reader))?;
                     map_err!(ensure_end(&signature_reader))?;
                     map_err!(ensure_end(r))?;
@@ -1434,7 +1435,7 @@ async fn read_userauth_info_response<H: Handler + Send, R: Reader>(
     write: &mut Vec<u8>,
     auth_request: &mut AuthRequest,
     user: &str,
-    r: &mut R,
+    r: &mut Decoder<R>,
 ) -> Result<bool, H::Error> {
     if let Some(CurrentRequest::KeyboardInteractive { ref submethods }) = auth_request.current {
         let n = map_err!(u32::decode(r))?;
@@ -1514,7 +1515,7 @@ impl Session {
         &mut self,
         handler: &mut H,
         msg: u8,
-        r: &mut R,
+        r: &mut Decoder<R>,
     ) -> Result<(), H::Error> {
         match msg {
             msg::CHANNEL_OPEN => self.server_handle_channel_open(handler, r).await,
@@ -2110,7 +2111,7 @@ impl Session {
     async fn server_handle_channel_open<H: Handler + Send, R: Reader>(
         &mut self,
         handler: &mut H,
-        r: &mut R,
+        r: &mut Decoder<R>,
     ) -> Result<(), H::Error> {
         let msg = OpenChannelMessage::parse(r)?;
 
