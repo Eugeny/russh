@@ -133,3 +133,74 @@ async fn server_announces_host_keys_under_delayed_compression() {
         std::borrow::Cow::Borrowed(&[russh::compression::ZLIB_LEGACY]);
     assert_announces_every_host_key(client_config).await;
 }
+
+#[tokio::test]
+async fn server_proves_every_announced_host_key() {
+    let (handle, mut announced) = connect(host_keys(), client::Config::default()).await;
+    let keys = next_announcement(&mut announced).await;
+
+    handle.hostkeys_prove(keys).await.unwrap();
+
+    handle
+        .disconnect(Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn server_refuses_to_prove_a_key_it_does_not_hold() {
+    let (handle, mut announced) = connect(host_keys(), client::Config::default()).await;
+    let keys = next_announcement(&mut announced).await;
+    let mut with_unknown = keys.clone();
+    with_unknown.push(
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone(),
+    );
+
+    assert!(matches!(
+        handle.hostkeys_prove(with_unknown).await,
+        Err(russh::Error::RequestDenied)
+    ));
+    handle.hostkeys_prove(keys).await.unwrap();
+
+    handle
+        .disconnect(Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "key-rsa")]
+#[tokio::test]
+async fn server_proves_rsa_host_key_with_the_hash_the_client_accepts() {
+    use russh::keys::HashAlg;
+
+    let rsa = PrivateKey::random(&mut rand::rng(), Algorithm::Rsa { hash: None }).unwrap();
+    for accepted in [
+        vec![Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        }],
+        vec![
+            Algorithm::Ed25519,
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+        ],
+    ] {
+        let mut keys = host_keys();
+        keys.push(rsa.clone());
+        let mut client_config = client::Config::default();
+        client_config.preferred.key = std::borrow::Cow::Owned(accepted);
+
+        let (handle, mut announced) = connect(keys, client_config).await;
+        let keys = next_announcement(&mut announced).await;
+
+        handle.hostkeys_prove(keys).await.unwrap();
+
+        handle
+            .disconnect(Disconnect::ByApplication, "", "")
+            .await
+            .unwrap();
+    }
+}

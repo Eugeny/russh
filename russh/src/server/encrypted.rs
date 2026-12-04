@@ -24,13 +24,47 @@ use log::{debug, error, info, trace, warn};
 use msg;
 use signature::Verifier;
 use ssh_encoding::{Decode, Decoder, Encode, Reader};
-use ssh_key::{PublicKey, Signature};
+use ssh_key::{Algorithm, HashAlg, PublicKey, Signature};
 use tokio::time::Instant;
 
 use super::*;
-use crate::helpers::{AlgorithmExt, NameList};
+use crate::helpers::{AlgorithmExt, NameList, sign_with_hash_alg};
+use crate::keys::PrivateKeyWithHashAlg;
+use crate::keys::key::parse_public_key;
 use crate::map_err;
 use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
+
+fn hostkeys_proof(
+    keys: &[PrivateKey],
+    session_id: &[u8],
+    kex_host_key_algorithm: &Algorithm,
+    r: &mut Decoder<impl Reader>,
+) -> Result<Vec<u8>, crate::Error> {
+    let rsa_hash = match kex_host_key_algorithm {
+        Algorithm::Rsa { hash } => *hash,
+        _ => Some(HashAlg::Sha512),
+    };
+    let mut proof = Vec::new();
+    while !r.is_finished() {
+        let blob = Bytes::decode(r)?;
+        let requested = parse_public_key(&blob)?;
+        let key = keys
+            .iter()
+            .find(|key| key.public_key().key_data() == requested.key_data())
+            .ok_or(crate::Error::UnknownKey)?;
+
+        let mut signed = CryptoVec::new();
+        "hostkeys-prove-00@openssh.com".encode(&mut signed)?;
+        session_id.encode(&mut signed)?;
+        blob.encode(&mut signed)?;
+        sign_with_hash_alg(
+            &PrivateKeyWithHashAlg::new(Arc::new(key.clone()), rsa_hash),
+            &signed,
+        )?
+        .encode(&mut proof)?;
+    }
+    Ok(proof)
+}
 
 impl Session {
     /// Returns false iff a request was rejected.
@@ -946,6 +980,7 @@ mod tests {
             exchange: Some(Exchange::default()),
             kex: KEXES.get(&KEX_NONE).expect("none kex").make(),
             key: 0,
+            host_key_algorithm: ssh_key::Algorithm::Ed25519,
             client_mac: mac::NONE,
             server_mac: mac::NONE,
             session_id: CryptoVec::new(),
@@ -2004,6 +2039,30 @@ impl Session {
                             self.request_success();
                         } else {
                             self.request_failure();
+                        }
+                        Ok(())
+                    }
+                    "hostkeys-prove-00@openssh.com" => {
+                        if let Some(ref mut enc) = self.common.encrypted {
+                            match hostkeys_proof(
+                                &self.common.config.keys,
+                                &enc.session_id,
+                                &enc.host_key_algorithm,
+                                r,
+                            ) {
+                                Ok(proof) if self.common.wants_reply => {
+                                    self.common.wants_reply = false;
+                                    push_packet!(enc.write, {
+                                        enc.write.push(msg::REQUEST_SUCCESS);
+                                        enc.write.extend_from_slice(&proof);
+                                    })
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    warn!("refusing hostkeys-prove-00@openssh.com: {e:?}");
+                                    self.request_failure();
+                                }
+                            }
                         }
                         Ok(())
                     }
