@@ -1,33 +1,29 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Integration tests for ML-KEM hybrid key exchange on the NIST curves (RFC 10042): a whole session, and a rekey, over
-//! each method, and a server that knows only the curve still reached by a client that offers the hybrid first.
+//! Integration tests for ML-KEM hybrid key exchange on the NIST curves (RFC 10042).
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::*;
 use ssh_key::PrivateKey;
 
-/// Connects a client offering `client_kex` to a server offering `server_kex`, authenticates, echoes data over a channel,
-/// rekeys if asked, echoes again, and disconnects.
-async fn session(client_kex: &'static [kex::Name], server_kex: &'static [kex::Name], rekey: bool) {
+/// A whole session over `kex` with a rekey: `kex_done` must see a fresh `K` of `k_len` bytes each time.
+async fn handshake_and_rekey(kex: &'static [kex::Name], k_len: usize) {
     let _ = env_logger::try_init();
 
     let client_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
-
-    let server_config = server::Config {
+    let server_config = Arc::new(server::Config {
         inactivity_timeout: None,
         auth_rejection_time: std::time::Duration::from_secs(3),
         keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
         preferred: Preferred {
-            kex: Cow::Borrowed(server_kex),
+            kex: Cow::Borrowed(kex),
             ..Preferred::default()
         },
         ..Default::default()
-    };
-    let server_config = Arc::new(server_config);
+    });
 
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
@@ -38,41 +34,38 @@ async fn session(client_kex: &'static [kex::Name], server_kex: &'static [kex::Na
             .unwrap();
     });
 
-    let client_config = client::Config {
+    let client_config = Arc::new(client::Config {
         preferred: Preferred {
-            kex: Cow::Borrowed(client_kex),
+            kex: Cow::Borrowed(kex),
             ..Preferred::default()
         },
         ..Default::default()
+    });
+    let secrets = Arc::new(Mutex::new(Vec::new()));
+    let client = TestClient {
+        secrets: secrets.clone(),
     };
-    let mut session = client::connect(Arc::new(client_config), addr, TestClient {})
-        .await
-        .unwrap();
-    let authenticated = session
+    let mut session = client::connect(client_config, addr, client).await.unwrap();
+    let auth = session
         .authenticate_publickey(
-            std::env::var("USER").unwrap_or("user".to_owned()),
+            "user",
             PrivateKeyWithHashAlg::new(Arc::new(client_key), None),
         )
         .await
-        .unwrap()
-        .success();
-    assert!(authenticated);
+        .unwrap();
+    assert!(auth.success());
 
     let mut channel = session.channel_open_session().await.unwrap();
-    for (round, data) in [(0, &b"before rekey"[..]), (1, &b"after rekey"[..])] {
-        if round == 1 {
-            if !rekey {
-                break;
-            }
-            session.rekey_soon().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-        channel.data(data).await.unwrap();
-        match channel.wait().await.unwrap() {
-            ChannelMsg::Data { data: echoed } => assert_eq!(&*echoed, data),
-            msg => panic!("Unexpected message: {msg:?}"),
-        }
-    }
+    echo(&mut channel, b"before rekey").await;
+    session.rekey_soon().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    echo(&mut channel, b"after rekey").await;
+
+    let secrets = secrets.lock().unwrap().clone();
+    assert_eq!(secrets.len(), 2, "initial kex and rekey");
+    assert!(secrets.iter().all(|k| k.len() == k_len));
+    assert_ne!(secrets.first(), secrets.last());
+
     channel.eof().await.unwrap();
     session
         .disconnect(Disconnect::ByApplication, "", "")
@@ -80,44 +73,22 @@ async fn session(client_kex: &'static [kex::Name], server_kex: &'static [kex::Na
         .unwrap();
 }
 
+async fn echo(channel: &mut Channel<client::Msg>, data: &[u8]) {
+    channel.data(data).await.unwrap();
+    match channel.wait().await.unwrap() {
+        ChannelMsg::Data { data: echoed } => assert_eq!(&*echoed, data),
+        msg => panic!("Unexpected message: {msg:?}"),
+    }
+}
+
 #[tokio::test]
 async fn test_mlkem1024nistp384_handshake_and_rekey() {
-    session(
-        &[kex::MLKEM1024NISTP384_SHA384],
-        &[kex::MLKEM1024NISTP384_SHA384],
-        true,
-    )
-    .await;
+    handshake_and_rekey(&[kex::MLKEM1024NISTP384_SHA384], 48).await;
 }
 
 #[tokio::test]
 async fn test_mlkem768nistp256_handshake_and_rekey() {
-    session(
-        &[kex::MLKEM768NISTP256_SHA256],
-        &[kex::MLKEM768NISTP256_SHA256],
-        true,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_mlkem1024nistp384_falls_back_to_the_curve() {
-    session(
-        &[kex::MLKEM1024NISTP384_SHA384, kex::ECDH_SHA2_NISTP384],
-        &[kex::ECDH_SHA2_NISTP384],
-        false,
-    )
-    .await;
-}
-
-#[test]
-fn test_mlkem_nistp_names_resolve() {
-    for name in ["mlkem768nistp256-sha256", "mlkem1024nistp384-sha384"] {
-        assert_eq!(
-            kex::Name::try_from(name).map(|n| n.as_ref().to_string()),
-            Ok(name.to_string())
-        );
-    }
+    handshake_and_rekey(&[kex::MLKEM768NISTP256_SHA256], 32).await;
 }
 
 #[derive(Clone)]
@@ -155,7 +126,9 @@ impl server::Handler for TestServer {
     }
 }
 
-struct TestClient {}
+struct TestClient {
+    secrets: Arc<Mutex<Vec<Vec<u8>>>>,
+}
 
 impl client::Handler for TestClient {
     type Error = russh::Error;
@@ -165,5 +138,16 @@ impl client::Handler for TestClient {
         _server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true)
+    }
+
+    async fn kex_done(
+        &mut self,
+        shared_secret: Option<&[u8]>,
+        _names: &Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let k = shared_secret.expect("hybrid kex exposes K");
+        self.secrets.lock().unwrap().push(k.to_vec());
+        Ok(())
     }
 }

@@ -54,7 +54,7 @@ inout = { version = "0.2" }
 keccak = "0.2.0"
 log.workspace = true
 md5 = "0.8"
-ml-kem = "0.3"
+ml-kem = { version = "0.3", features = ["zeroize"] }
 module-lattice = "0.2"
 num-bigint = { version = "0.5", features = ["rand_0_10"] }
 p256 = { version = "0.14", features = ["ecdh"] }

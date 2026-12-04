@@ -19,9 +19,9 @@ mod curve25519;
 pub mod dh;
 mod ecdh_nistp;
 mod hybrid_mlkem;
+mod hybrid_mlkem_nistp;
 #[cfg(feature = "sntrup")]
 mod hybrid_sntrup;
-mod hybrid_mlkem_nistp;
 mod none;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -41,9 +41,9 @@ use digest::Digest;
 use ecdh_nistp::{EcdhNistP256KexType, EcdhNistP384KexType, EcdhNistP521KexType};
 use enum_dispatch::enum_dispatch;
 use hybrid_mlkem::MlKem768X25519KexType;
+use hybrid_mlkem_nistp::{MlKem1024NistP384KexType, MlKem768NistP256KexType};
 #[cfg(feature = "sntrup")]
 use hybrid_sntrup::Sntrup761X25519KexType;
-use hybrid_mlkem_nistp::{MlKem1024NistP384KexType, MlKem768NistP256KexType};
 use p256::NistP256;
 use p384::NistP384;
 use p521::NistP521;

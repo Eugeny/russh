@@ -52,13 +52,17 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 **Recommended**
 
 - `mlkem768x25519-sha256` (post-quantum hybrid)
+- `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384` (post-quantum hybrid, RFC 10042, opt in)
 - `sntrup761x25519-sha512`, `sntrup761x25519-sha512@openssh.com` (post-quantum hybrid, requires the `sntrup` feature)
 - `curve25519-sha256`, `curve25519-sha256@libssh.org`
 - `diffie-hellman-group-exchange-sha256` (GEX)
 - `diffie-hellman-group18-sha512`, `diffie-hellman-group17-sha512`, `diffie-hellman-group16-sha512`, `diffie-hellman-group15-sha512`
 - `diffie-hellman-group14-sha256`
 - OpenSSH strict key exchange (Terrapin mitigation)
+- Extension negotiation (`ext-info-c`, `ext-info-s`, RFC 8308)
 - Programmatic group choice support for DH-GEX
+
+`Preferred::POST_QUANTUM` allows only the post-quantum hybrids, with no classical fallback.
 
 **Legacy**
 
@@ -101,6 +105,7 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 
 **Recommended**
 
+- `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384` (post-quantum hybrid)
 - `ssh-ed25519`
 - `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`
 - `rsa-sha2-256`, `rsa-sha2-512`

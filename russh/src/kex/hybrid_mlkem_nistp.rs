@@ -8,8 +8,7 @@
 use std::marker::PhantomData;
 
 use byteorder::{BigEndian, ByteOrder};
-use elliptic_curve::ecdh::{EphemeralSecret, SharedSecret as EcdhSharedSecret};
-use elliptic_curve::point::PointCompression;
+use elliptic_curve::ecdh::EphemeralSecret;
 use elliptic_curve::sec1::{FromSec1Point, ModulusSize, ToSec1Point};
 use elliptic_curve::{AffinePoint, Curve, CurveArithmetic, FieldBytesSize, Generate, PublicKey};
 use log::debug;
@@ -20,6 +19,7 @@ use p256::NistP256;
 use p384::NistP384;
 use sha2::{Digest, Sha256, Sha384};
 use ssh_encoding::{Encode, Writer};
+use zeroize::Zeroizing;
 
 use super::{compute_keys, KexAlgorithm, KexAlgorithmImplementor, KexType, SharedSecret};
 use crate::mac;
@@ -46,8 +46,8 @@ impl KexType for MlKem1024NistP384KexType {
 pub struct MlKemNistPKex<K: Kem, C: CurveArithmetic, D> {
     mlkem_secret: Option<Box<K::DecapsulationKey>>,
     ecdh_secret: Option<EphemeralSecret<C>>,
-    k_pq: Option<ml_kem::kem::SharedKey<K>>,
-    k_cl: Option<EcdhSharedSecret<C>>,
+    /// `K = HASH(K_PQ || K_CL)`.
+    k: Option<CryptoVec>,
     _digest: PhantomData<D>,
 }
 
@@ -56,10 +56,16 @@ impl<K: Kem, C: CurveArithmetic, D> MlKemNistPKex<K, C, D> {
         MlKemNistPKex {
             mlkem_secret: None,
             ecdh_secret: None,
-            k_pq: None,
-            k_cl: None,
+            k: None,
             _digest: PhantomData,
         }
+    }
+}
+
+impl<K: Kem, C: CurveArithmetic, D: Digest> MlKemNistPKex<K, C, D> {
+    fn set_k(&mut self, k_pq: &[u8], k_cl: &[u8]) {
+        let k = Zeroizing::new(D::new().chain_update(k_pq).chain_update(k_cl).finalize());
+        self.k = Some(CryptoVec::from_slice(&k));
     }
 }
 
@@ -67,41 +73,8 @@ impl<K: Kem, C: CurveArithmetic, D> std::fmt::Debug for MlKemNistPKex<K, C, D> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "MlKemNistPKex {{ mlkem_secret: [hidden], ecdh_secret: [hidden], k_pq: [hidden], k_cl: [hidden] }}",
+            "MlKemNistPKex {{ mlkem_secret: [hidden], ecdh_secret: [hidden], k: [hidden] }}",
         )
-    }
-}
-
-/// The length of an encapsulation key of `K`.
-fn encapsulation_key_len<K: Kem>() -> usize {
-    <K::EncapsulationKey as KeySizeUser>::KeySize::USIZE
-}
-
-/// The length of a ciphertext of `K`.
-fn ciphertext_len<K: Kem>() -> usize {
-    K::CiphertextSize::USIZE
-}
-
-/// Whether `len` is the length of a SEC1 point on `C`, uncompressed or compressed.
-fn is_point_len<C: Curve>(len: usize) -> bool {
-    let field = FieldBytesSize::<C>::USIZE;
-    len == 1 + 2 * field || len == 1 + field
-}
-
-impl<K, C, D> MlKemNistPKex<K, C, D>
-where
-    K: Kem,
-    C: CurveArithmetic,
-    D: Digest,
-{
-    /// `K = HASH(K_PQ || K_CL)`, `K_CL` the x-coordinate as a fixed-length big-endian array.
-    fn shared_secret(&self) -> Result<Vec<u8>, Error> {
-        let k_pq = self.k_pq.as_ref().ok_or(Error::KexInit)?;
-        let k_cl = self.k_cl.as_ref().ok_or(Error::KexInit)?;
-        let mut hasher = D::new();
-        hasher.update(k_pq.as_slice());
-        hasher.update(k_cl.raw_secret_bytes().as_slice());
-        Ok(hasher.finalize().to_vec())
     }
 }
 
@@ -109,7 +82,7 @@ impl<K, C, D> KexAlgorithmImplementor for MlKemNistPKex<K, C, D>
 where
     K: Kem,
     K::DecapsulationKey: Decapsulate,
-    C: Curve + CurveArithmetic + PointCompression,
+    C: Curve + CurveArithmetic,
     FieldBytesSize<C>: ModulusSize,
     AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
     D: Digest,
@@ -121,30 +94,25 @@ where
     fn server_dh(&mut self, exchange: &mut Exchange, payload: &[u8]) -> Result<(), Error> {
         debug!("server_dh (hybrid ML-KEM, NIST curve)");
 
-        if payload.first() != Some(&msg::KEX_HYBRID_INIT) || payload.len() < 5 {
+        if payload.first() != Some(&msg::KEX_HYBRID_INIT) {
             return Err(Error::Inconsistent);
         }
+        let c_init = payload
+            .get(1..5)
+            .map(|len| BigEndian::read_u32(len) as usize)
+            .and_then(|len| payload.get(5..)?.get(..len))
+            .ok_or(Error::Inconsistent)?;
 
-        #[allow(clippy::indexing_slicing)] // length checked
-        let c_init_len = BigEndian::read_u32(&payload[1..5]) as usize;
-
-        if payload.len() < 5 + c_init_len {
-            return Err(Error::Inconsistent);
-        }
-
-        #[allow(clippy::indexing_slicing)] // length checked
-        let c_init = &payload[5..5 + c_init_len];
-
-        // The two public keys' lengths, and FIPS 203's encapsulation key check (RFC 10042, Section 2.1).
-        let key_len = encapsulation_key_len::<K>();
-        if c_init.len() <= key_len || !is_point_len::<C>(c_init.len() - key_len) {
-            return Err(Error::Kex);
-        }
-        let (c_pk2, c_pk1) = c_init.split_at(key_len);
+        // C_INIT's length and FIPS 203's encapsulation key check (RFC 10042, Section 2.1).
+        // The point's parser checks its own length.
+        let (c_pk2, c_pk1) = c_init
+            .split_at_checked(<K::EncapsulationKey as KeySizeUser>::KeySize::USIZE)
+            .ok_or(Error::Kex)?;
         let c_pk2 = K::EncapsulationKey::new_from_slice(c_pk2).map_err(|_| Error::Kex)?;
         let c_pk1 = PublicKey::<C>::from_sec1_bytes(c_pk1).map_err(|_| Error::Kex)?;
 
         let (s_ct2, k_pq) = c_pk2.encapsulate_with_rng(&mut rand::rng());
+        let k_pq = Zeroizing::new(k_pq);
         let s_secret = EphemeralSecret::<C>::generate_from_rng(&mut rand::rng());
         let k_cl = s_secret.diffie_hellman(&c_pk1);
 
@@ -152,10 +120,9 @@ where
         exchange.server_ephemeral.extend_from_slice(s_ct2.as_slice());
         exchange
             .server_ephemeral
-            .extend_from_slice(&s_secret.public_key().to_sec1_bytes());
+            .extend_from_slice(s_secret.public_key().to_sec1_point(false).as_bytes());
 
-        self.k_pq = Some(k_pq);
-        self.k_cl = Some(k_cl);
+        self.set_k(k_pq.as_slice(), k_cl.raw_secret_bytes());
         Ok(())
     }
 
@@ -169,7 +136,8 @@ where
 
         client_ephemeral.clear();
         client_ephemeral.extend_from_slice(mlkem_public.to_bytes().as_slice());
-        client_ephemeral.extend_from_slice(&ecdh_secret.public_key().to_sec1_bytes());
+        client_ephemeral
+            .extend_from_slice(ecdh_secret.public_key().to_sec1_point(false).as_bytes());
 
         msg::KEX_HYBRID_INIT.encode(writer)?;
         client_ephemeral.as_slice().encode(writer)?;
@@ -180,29 +148,28 @@ where
     }
 
     fn compute_shared_secret(&mut self, remote_pubkey_: &[u8]) -> Result<(), Error> {
-        // The reply's two parts' lengths, before decapsulating (RFC 10042, Section 2.1).
-        let ct_len = ciphertext_len::<K>();
-        if remote_pubkey_.len() <= ct_len || !is_point_len::<C>(remote_pubkey_.len() - ct_len) {
-            return Err(Error::Kex);
-        }
-        let (s_ct2, s_pk1) = remote_pubkey_.split_at(ct_len);
+        // S_REPLY's length, before decapsulating (RFC 10042, Section 2.1).
+        // The point's parser checks its own length.
+        let (s_ct2, s_pk1) = remote_pubkey_
+            .split_at_checked(K::CiphertextSize::USIZE)
+            .ok_or(Error::Kex)?;
         let s_pk1 = PublicKey::<C>::from_sec1_bytes(s_pk1).map_err(|_| Error::Kex)?;
 
         let mlkem_secret = self.mlkem_secret.take().ok_or(Error::KexInit)?;
-        let k_pq = mlkem_secret
-            .decapsulate_slice(s_ct2)
-            .map_err(|_| Error::Kex)?;
+        let k_pq = Zeroizing::new(
+            mlkem_secret
+                .decapsulate_slice(s_ct2)
+                .map_err(|_| Error::Kex)?,
+        );
         let ecdh_secret = self.ecdh_secret.take().ok_or(Error::KexInit)?;
         let k_cl = ecdh_secret.diffie_hellman(&s_pk1);
 
-        self.k_pq = Some(k_pq);
-        self.k_cl = Some(k_cl);
+        self.set_k(k_pq.as_slice(), k_cl.raw_secret_bytes());
         Ok(())
     }
 
     fn shared_secret_bytes(&self) -> Option<&[u8]> {
-        // As for mlkem768x25519: the combined secret is computed in compute_keys; the ECDH part is what is held.
-        self.k_cl.as_ref().map(|k| k.raw_secret_bytes().as_slice())
+        self.k.as_deref()
     }
 
     fn compute_exchange_hash(
@@ -222,7 +189,7 @@ where
         exchange.client_ephemeral.encode(buffer)?;
         exchange.server_ephemeral.encode(buffer)?;
 
-        self.shared_secret()?.as_slice().encode(buffer)?;
+        self.k.as_deref().ok_or(Error::KexInit)?.encode(buffer)?;
 
         let mut hasher = D::new();
         hasher.update(&buffer);
@@ -239,7 +206,7 @@ where
         local_to_remote_mac: mac::Name,
         is_server: bool,
     ) -> Result<super::cipher::CipherPair, Error> {
-        let shared_secret = SharedSecret::from_string(&self.shared_secret()?)?;
+        let shared_secret = SharedSecret::from_string(self.k.as_deref().ok_or(Error::KexInit)?)?;
         compute_keys::<D>(
             Some(&shared_secret),
             session_id,
@@ -258,12 +225,14 @@ where
 mod tests {
     use super::*;
 
-    /// A client's INIT and the server's reply over `K`, `C` and `D`: (client, server, exchange).
-    fn exchange<K, C, D>() -> (MlKemNistPKex<K, C, D>, MlKemNistPKex<K, C, D>, Exchange)
+    /// A client's INIT and the server's reply over `K`, `C` and `D`: (client, server, exchange, K), K computed here
+    /// from the client's own secrets.
+    #[allow(clippy::type_complexity)]
+    fn exchange<K, C, D>() -> (MlKemNistPKex<K, C, D>, MlKemNistPKex<K, C, D>, Exchange, Vec<u8>)
     where
         K: Kem,
         K::DecapsulationKey: Decapsulate,
-        C: Curve + CurveArithmetic + PointCompression,
+        C: Curve + CurveArithmetic,
         FieldBytesSize<C>: ModulusSize,
         AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
         D: Digest,
@@ -284,53 +253,81 @@ mod tests {
             .client_dh(&mut exchange.client_ephemeral, &mut init)
             .unwrap();
         server.server_dh(&mut exchange, &init).unwrap();
+        // K = HASH(K_PQ || K_CL), before the client uses its secrets up.
+        let (s_ct2, s_pk1) = exchange
+            .server_ephemeral
+            .split_at(K::CiphertextSize::USIZE);
+        let k_pq = client
+            .mlkem_secret
+            .as_ref()
+            .unwrap()
+            .decapsulate_slice(s_ct2)
+            .map_err(|_| ())
+            .unwrap();
+        let s_pk1 = PublicKey::<C>::from_sec1_bytes(s_pk1).unwrap();
+        let k_cl = client.ecdh_secret.as_ref().unwrap().diffie_hellman(&s_pk1);
+        let k = D::new()
+            .chain_update(k_pq.as_slice())
+            .chain_update(k_cl.raw_secret_bytes())
+            .finalize()
+            .to_vec();
         client
             .compute_shared_secret(&exchange.server_ephemeral)
             .unwrap();
-        (client, server, exchange)
+        (client, server, exchange, k)
     }
 
     fn agrees<K, C, D>(init_len: usize, reply_len: usize, hash_len: usize)
     where
         K: Kem,
         K::DecapsulationKey: Decapsulate,
-        C: Curve + CurveArithmetic + PointCompression,
+        C: Curve + CurveArithmetic,
         FieldBytesSize<C>: ModulusSize,
         AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
         D: Digest,
     {
-        let (client, server, exchange) = exchange::<K, C, D>();
+        let (client, server, exchange, k) = exchange::<K, C, D>();
         assert_eq!(exchange.client_ephemeral.len(), init_len);
         assert_eq!(exchange.server_ephemeral.len(), reply_len);
-        assert_eq!(client.k_pq, server.k_pq);
-        assert_eq!(
-            client.k_cl.as_ref().unwrap().raw_secret_bytes(),
-            server.k_cl.as_ref().unwrap().raw_secret_bytes()
-        );
-        // K = HASH(K_PQ || K_CL), K_CL the fixed-length x-coordinate.
-        let mut k = D::new();
-        k.update(client.k_pq.as_ref().unwrap().as_slice());
-        k.update(client.k_cl.as_ref().unwrap().raw_secret_bytes().as_slice());
-        assert_eq!(client.shared_secret().unwrap(), k.finalize().to_vec());
-        assert_eq!(client.shared_secret().unwrap().len(), hash_len);
+        assert_eq!(k.len(), hash_len);
+        assert_eq!(client.shared_secret_bytes(), Some(&k[..]));
+        assert_eq!(server.shared_secret_bytes(), Some(&k[..]));
+
+        // H = HASH(V_C || V_S || I_C || I_S || K_S || C_INIT || S_REPLY || K), each a string (K_S comes encoded).
+        let mut h = Vec::new();
+        for field in [
+            &exchange.client_id[..],
+            &exchange.server_id[..],
+            &exchange.client_kex_init[..],
+            &exchange.server_kex_init[..],
+        ] {
+            field.encode(&mut h).unwrap();
+        }
+        h.extend_from_slice(b"host key");
+        for field in [
+            &exchange.client_ephemeral[..],
+            &exchange.server_ephemeral[..],
+            &k[..],
+        ] {
+            field.encode(&mut h).unwrap();
+        }
+        let h = D::digest(&h).to_vec();
         let mut buffer = CryptoVec::new();
-        let h_client = client
-            .compute_exchange_hash(b"host key", &exchange, &mut buffer)
-            .unwrap();
-        let h_server = server
-            .compute_exchange_hash(b"host key", &exchange, &mut buffer)
-            .unwrap();
-        assert_eq!(h_client, h_server);
-        assert_eq!(h_client.len(), hash_len);
+        for side in [&client, &server] {
+            let h_side = side
+                .compute_exchange_hash(b"host key", &exchange, &mut buffer)
+                .unwrap();
+            assert_eq!(h_side, h);
+        }
     }
 
     #[test]
-    fn mlkem1024nistp384_agrees_with_rfc_lengths_and_sha384() {
+    fn test_mlkem1024nistp384_agrees() {
         agrees::<MlKem1024, NistP384, Sha384>(1568 + 97, 1568 + 97, 48);
     }
 
     #[test]
-    fn mlkem768nistp256_agrees_with_rfc_lengths_and_sha256() {
+    fn test_mlkem768nistp256_agrees() {
         agrees::<MlKem768, NistP256, Sha256>(1184 + 65, 1088 + 65, 32);
     }
 
@@ -355,11 +352,13 @@ mod tests {
     }
 
     #[test]
-    fn the_server_refuses_a_malformed_init() {
+    fn test_server_refuses_malformed_init() {
         let (key, point) = client_init();
         assert!(!server_refuses(&init(&key, &point)));
-        // Too short to carry a length, without a panic.
+        // Too short to carry a length.
         assert!(server_refuses(&[msg::KEX_HYBRID_INIT, 0, 0]));
+        // A length past the end of the message.
+        assert!(server_refuses(&[msg::KEX_HYBRID_INIT, 0xff, 0xff, 0xff, 0xff, 0]));
         // A length that is not the two keys'.
         assert!(server_refuses(&init(&key, &point[..96])));
         assert!(server_refuses(&init(&key[..1567], &point)));
@@ -375,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_takes_a_compressed_point() {
+    fn test_server_accepts_compressed_point() {
         let (key, point) = client_init();
         let compressed = PublicKey::<NistP384>::from_sec1_bytes(&point)
             .unwrap()
@@ -385,23 +384,18 @@ mod tests {
     }
 
     #[test]
-    fn the_client_refuses_a_malformed_reply() {
-        let (mut client, _, exchange) = exchange::<MlKem1024, NistP384, Sha384>();
+    fn test_client_refuses_malformed_reply() {
+        let (mut client, _, exchange, _) = exchange::<MlKem1024, NistP384, Sha384>();
         let reply = exchange.server_ephemeral.clone();
-        for bad in [&reply[..100], &reply[..reply.len() - 1], &[]] {
-            let mut fresh = MlKemNistPKex::<MlKem1024, NistP384, Sha384>::new();
-            fresh
-                .client_dh(&mut Vec::new(), &mut Vec::new())
-                .unwrap();
-            assert!(fresh.compute_shared_secret(bad).is_err());
-        }
         let mut off = reply.clone();
         let last = off.len() - 1;
         off[last] ^= 1;
-        let mut fresh = MlKemNistPKex::<MlKem1024, NistP384, Sha384>::new();
-        fresh.client_dh(&mut Vec::new(), &mut Vec::new()).unwrap();
-        assert!(fresh.compute_shared_secret(&off).is_err());
-        // Its state is used once.
+        for bad in [&reply[..100], &reply[..reply.len() - 1], &[], &off[..]] {
+            let mut fresh = MlKemNistPKex::<MlKem1024, NistP384, Sha384>::new();
+            fresh.client_dh(&mut Vec::new(), &mut Vec::new()).unwrap();
+            assert!(fresh.compute_shared_secret(bad).is_err());
+        }
+        // The client's secrets are used once.
         assert!(client.compute_shared_secret(&reply).is_err());
     }
 }
