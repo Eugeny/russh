@@ -7,7 +7,7 @@ use byteorder::{BigEndian, ByteOrder};
 use bytes::Bytes;
 use futures::future::Future;
 use futures::stream::{Stream, StreamExt};
-use ssh_encoding::{Decode, Encode, Reader};
+use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{HashAlg, PrivateKey};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -163,10 +163,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
                     msg::FAILURE.encode(writebuf)?
                 }
             }
-            Some((&13, mut r))
+            Some((&13, r))
                 if !is_locked && agentref.confirm_request(MessageType::Sign).await =>
             {
                 // sign request
+                let mut r = Decoder::new(r)?;
                 let agent = self.agent.take().ok_or(Error::AgentFailure)?;
                 let (agent, signed) = self.try_sign(agent, &mut r, writebuf).await?;
                 self.agent = Some(agent);
@@ -177,19 +178,21 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
                     writebuf.push(msg::FAILURE)
                 }
             }
-            Some((&17, mut r))
+            Some((&17, r))
                 if !is_locked && agentref.confirm_request(MessageType::AddKeys).await =>
             {
                 // add identity
+                let mut r = Decoder::new(r)?;
                 if let Ok(true) = self.add_key(&mut r, false, writebuf).await {
                 } else {
                     writebuf.push(msg::FAILURE)
                 }
             }
-            Some((&18, mut r))
+            Some((&18, r))
                 if !is_locked && agentref.confirm_request(MessageType::RemoveKeys).await =>
             {
                 // remove identity
+                let mut r = Decoder::new(r)?;
                 if let Ok(true) = self.remove_identity(&mut r) {
                     writebuf.push(msg::SUCCESS)
                 } else {
@@ -207,30 +210,33 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
                     writebuf.push(msg::FAILURE)
                 }
             }
-            Some((&22, mut r))
+            Some((&22, r))
                 if !is_locked && agentref.confirm_request(MessageType::Lock).await =>
             {
                 // lock
+                let mut r = Decoder::new(r)?;
                 if let Ok(()) = self.lock(&mut r) {
                     writebuf.push(msg::SUCCESS)
                 } else {
                     writebuf.push(msg::FAILURE)
                 }
             }
-            Some((&23, mut r))
+            Some((&23, r))
                 if is_locked && agentref.confirm_request(MessageType::Unlock).await =>
             {
                 // unlock
+                let mut r = Decoder::new(r)?;
                 if let Ok(true) = self.unlock(&mut r) {
                     writebuf.push(msg::SUCCESS)
                 } else {
                     writebuf.push(msg::FAILURE)
                 }
             }
-            Some((&25, mut r))
+            Some((&25, r))
                 if !is_locked && agentref.confirm_request(MessageType::AddKeys).await =>
             {
                 // add identity constrained
+                let mut r = Decoder::new(r)?;
                 if let Ok(true) = self.add_key(&mut r, true, writebuf).await {
                 } else {
                     writebuf.push(msg::FAILURE)
@@ -246,7 +252,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
         Ok(())
     }
 
-    fn lock<R: Reader>(&self, r: &mut R) -> Result<(), Error> {
+    fn lock<R: Reader>(&self, r: &mut Decoder<R>) -> Result<(), Error> {
         let password = Bytes::decode(r)?;
         let mut lock = self.lock.0.write().or(Err(Error::AgentFailure))?;
         // Two LOCK requests can both pass `confirm_request`. The second must
@@ -258,7 +264,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
         Ok(())
     }
 
-    fn unlock<R: Reader>(&self, r: &mut R) -> Result<bool, Error> {
+    fn unlock<R: Reader>(&self, r: &mut Decoder<R>) -> Result<bool, Error> {
         let password = Bytes::decode(r)?;
         let mut lock = self.lock.0.write().or(Err(Error::AgentFailure))?;
         if bool::from(lock[..].ct_eq(&password)) {
@@ -269,7 +275,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
         }
     }
 
-    fn remove_identity<R: Reader>(&self, r: &mut R) -> Result<bool, Error> {
+    fn remove_identity<R: Reader>(&self, r: &mut Decoder<R>) -> Result<bool, Error> {
         if let Ok(mut keys) = self.keys.0.write() {
             if keys.remove(&Bytes::decode(r)?.to_vec()).is_some() {
                 Ok(true)
@@ -283,7 +289,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
 
     async fn add_key<R: Reader>(
         &self,
-        r: &mut R,
+        r: &mut Decoder<R>,
         constrained: bool,
         writebuf: &mut Vec<u8>,
     ) -> Result<bool, Error> {
@@ -329,7 +335,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
     async fn try_sign<R: Reader>(
         &self,
         agent: A,
-        r: &mut R,
+        r: &mut Decoder<R>,
         writebuf: &mut Vec<u8>,
     ) -> Result<(A, bool), Error> {
         let mut needs_confirm = false;
@@ -392,6 +398,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
 #[cfg(test)]
 mod tests {
     use byteorder::{BigEndian, ByteOrder};
+    use ssh_encoding::Decoder;
     use tokio::io::AsyncWriteExt;
 
     use super::{Connection, KeyStore, Lock, MAX_AGENT_FRAME_LEN};
@@ -457,7 +464,7 @@ mod tests {
         payload.resize(payload.len() + 10_000, super::msg::CONSTRAIN_CONFIRM);
 
         let mut writebuf = Vec::new();
-        let mut r = &payload[..];
+        let mut r = Decoder::new(&payload[..]).unwrap();
         assert!(connection.add_key(&mut r, true, &mut writebuf).await.unwrap());
 
         let keys = connection.keys.0.read().unwrap();
@@ -499,7 +506,7 @@ mod tests {
         let payload = add(3600);
         assert!(
             connection
-                .add_key(&mut &payload[..], true, &mut Vec::new())
+                .add_key(&mut Decoder::new(&payload[..]).unwrap(), true, &mut Vec::new())
                 .await
                 .unwrap()
         );
@@ -510,7 +517,7 @@ mod tests {
         let payload = add(0);
         assert!(
             connection
-                .add_key(&mut &payload[..], true, &mut Vec::new())
+                .add_key(&mut Decoder::new(&payload[..]).unwrap(), true, &mut Vec::new())
                 .await
                 .unwrap()
         );
@@ -581,7 +588,7 @@ mod tests {
             let mut writebuf = Vec::new();
             let agent = connection.agent.clone().unwrap();
             connection
-                .try_sign(agent, &mut &payload[..], &mut writebuf)
+                .try_sign(agent, &mut Decoder::new(&payload[..]).unwrap(), &mut writebuf)
                 .await
                 .unwrap()
                 .1
@@ -680,8 +687,8 @@ mod tests {
 
         let mut payload = Vec::new();
         b"pw".as_slice().encode(&mut payload).unwrap();
-        connection.lock(&mut &payload[..]).unwrap();
-        assert!(connection.lock(&mut &payload[..]).is_err());
+        connection.lock(&mut Decoder::new(&payload[..]).unwrap()).unwrap();
+        assert!(connection.lock(&mut Decoder::new(&payload[..]).unwrap()).is_err());
         assert_eq!(&connection.lock.0.read().unwrap()[..], b"pw");
     }
 }

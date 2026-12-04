@@ -1515,10 +1515,12 @@ impl Session {
             // If client sent a ext-info-c message in the kex list, it supports RFC 8308 extension negotiation.
             let mut key_extension_client = false;
             if let Some(e) = &enc.exchange {
-                let Some(mut r) = e.client_kex_init.get(17..) else {
+                let Some(r) = e.client_kex_init.get(17..) else {
                     return Ok(());
                 };
-                if let Ok(kex_list) = NameList::decode(&mut r) {
+                if let Ok(kex_list) =
+                    ssh_encoding::Decoder::new(r).and_then(|mut r| NameList::decode(&mut r))
+                {
                     use super::negotiation::Select;
                     key_extension_client = super::negotiation::Server::select(
                         &[EXTENSION_SUPPORT_AS_CLIENT],
