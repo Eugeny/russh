@@ -43,15 +43,13 @@ russh = { version = "0.63", features = ["aws-lc-rs"] }
 russh = { version = "0.63", default-features = false, features = ["ring"] }
 ```
 
-### Feature flags
-
-Each algorithm below is tagged with the crate feature that enables it; untagged ones are always available. All are on by default except those marked "off by default", so `default-features = false` plus a backend and only the features you need shrinks the dependency graph and binary size. Other default features: `key-encryption` (passphrase-protected keys and PuTTY PPK) and `flate2` (compression).
-
 ## Supported algorithms
 
 Russh aims for broad interoperability, so it supports both algorithms currently considered safe and a set of older ones that allow connections to older switches etc. Legacy algorithms are opt in.
 
 ### Key exchange
+
+* Tagged with the corresponding crate feature 
 
 **Recommended**
 
@@ -65,8 +63,6 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 - OpenSSH strict key exchange (Terrapin mitigation)
 - Extension negotiation (`ext-info-c`, `ext-info-s`, RFC 8308)
 - Programmatic group choice support for DH-GEX
-
-`Preferred::POST_QUANTUM` allows only the post-quantum hybrids, with no classical fallback.
 
 **Legacy**
 
@@ -90,7 +86,7 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 
 ### MACs
 
-Only compiled with `cipher-aes-ctr` or `cipher-aes-cbc`: the other ciphers are AEAD and need no MAC.
+* Only compiled with `cipher-aes-ctr` or `cipher-aes-cbc` (other ciphers do not need a MAC)
 
 **Recommended**
 
