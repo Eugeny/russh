@@ -671,6 +671,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcpip_forward_success_uses_the_requested_port_mode() {
+        let mut session = test_authenticated_session();
+        let mut handler = ChannelCallbackProbe::default();
+        let allocated_port = 12345u32;
+        let mut packet = vec![msg::REQUEST_SUCCESS];
+        allocated_port.encode(&mut packet).unwrap();
+
+        for (requested_port, expected) in [(23456, 0), (0, allocated_port)] {
+            let (return_channel, mut reply) = tokio::sync::oneshot::channel();
+            session
+                .tcpip_forward("127.0.0.1", requested_port, Some(return_channel))
+                .unwrap();
+            session.process_packet(&mut handler, &packet).await.unwrap();
+            assert_eq!(reply.try_recv().unwrap(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn channel_request_for_unconfirmed_server_open_does_not_call_handler() {
         let mut session = test_authenticated_session();
         let channel = insert_unconfirmed_server_open(&mut session);
@@ -2044,9 +2062,12 @@ impl Session {
                         map_err!(ensure_end(r))?;
                         let _ = return_channel.send(());
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
-                        let result = if r.is_finished() {
-                            // If a specific port was requested, the reply has no data
+                    Some(GlobalRequestResponse::TcpIpForward {
+                        return_channel,
+                        allocate_port,
+                    }) => {
+                        let result = if !allocate_port || r.is_finished() {
+                            // RFC 4254 §7.1 only defines a reply port for allocations.
                             Some(0)
                         } else {
                             match u32::decode(r) {
@@ -2088,7 +2109,7 @@ impl Session {
                     Some(GlobalRequestResponse::Ping(return_channel)) => {
                         let _ = return_channel.send(());
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
+                    Some(GlobalRequestResponse::TcpIpForward { return_channel, .. }) => {
                         let _ = return_channel.send(None);
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {

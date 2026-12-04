@@ -2406,6 +2406,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcpip_forward_success_uses_the_requested_port_mode() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let allocated_port = 12345u32;
+        let mut packet = vec![msg::REQUEST_SUCCESS];
+        allocated_port.encode(&mut packet).unwrap();
+
+        for (requested_port, expected) in [(23456, 0), (0, allocated_port)] {
+            let (return_channel, mut reply) = oneshot::channel();
+            session
+                .tcpip_forward(Some(return_channel), "127.0.0.1", requested_port)
+                .unwrap();
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .unwrap();
+            assert_eq!(reply.try_recv().unwrap(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn global_request_is_answered_only_if_it_wants_a_reply() {
         let (mut session, _sender, _replies) = keyboard_interactive_session();
         session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;

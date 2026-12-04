@@ -1458,7 +1458,10 @@ impl Session {
             let want_reply = reply_channel.is_some();
             if let Some(reply_channel) = reply_channel {
                 self.open_global_requests.push_back(
-                    crate::session::GlobalRequestResponse::TcpIpForward(reply_channel),
+                    crate::session::GlobalRequestResponse::TcpIpForward {
+                        return_channel: reply_channel,
+                        allocate_port: port == 0,
+                    },
                 );
             }
             push_packet!(enc.write, {
