@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use bytes::Bytes;
 use log::debug;
 use rand_core::Rng;
-use ssh_encoding::{Decode, Encode};
+use ssh_encoding::{Decode, Decoder, Encode};
 #[cfg(feature = "ecdsa")]
 use ssh_key::EcdsaCurve;
 use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey};
@@ -25,14 +25,14 @@ use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey};
 use crate::cipher::CIPHERS;
 use crate::helpers::{AlgorithmExt, NameList};
 use crate::kex::{
-    KexCause, EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER, KexCause,
 };
 use crate::keys::key::safe_rng;
 use crate::parsing::ensure_end;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::server::Config;
 use crate::sshbuffer::PacketWriter;
-use crate::{cipher, compression, kex, mac, msg, AlgorithmKind, Error};
+use crate::{AlgorithmKind, Error, cipher, compression, kex, mac, msg};
 
 #[cfg(target_arch = "wasm32")]
 /// WASM-only stub
@@ -192,6 +192,20 @@ const SAFE_KEX_ORDER: &[kex::Name] = &[
     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
 ];
 
+const POST_QUANTUM_KEX_ORDER: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
+    #[cfg(feature = "sntrup")]
+    kex::SNTRUP761X25519_SHA512,
+    #[cfg(feature = "sntrup")]
+    kex::SNTRUP761X25519_SHA512_OPENSSH,
+    kex::MLKEM768NISTP256_SHA256,
+    kex::MLKEM1024NISTP384_SHA384,
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_SUPPORT_AS_SERVER,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
 const KEX_EXTENSION_NAMES: &[kex::Name] = &[
     kex::EXTENSION_SUPPORT_AS_CLIENT,
     kex::EXTENSION_SUPPORT_AS_SERVER,
@@ -252,6 +266,8 @@ impl Preferred {
                 hash: Some(HashAlg::Sha256),
             },
             Algorithm::Rsa { hash: None },
+            Algorithm::MlDsa44Ed25519,
+            Algorithm::MlDsa87P384,
         ]),
         cipher: Cow::Borrowed(CIPHER_ORDER),
         mac: Cow::Borrowed(SAFE_HMAC_ORDER),
@@ -265,6 +281,12 @@ impl Preferred {
         cipher: Cow::Borrowed(CIPHER_ORDER),
         mac: Cow::Borrowed(SAFE_HMAC_ORDER),
         compression: Cow::Borrowed(COMPRESSION_ORDER),
+    };
+
+    /// [`Preferred::DEFAULT`] with only post-quantum hybrid key exchanges
+    pub const POST_QUANTUM: Preferred = Preferred {
+        kex: Cow::Borrowed(POST_QUANTUM_KEX_ORDER),
+        ..Preferred::DEFAULT
     };
 }
 
@@ -292,9 +314,7 @@ pub(crate) trait Select {
         available_certificates: Option<&[Certificate]>,
         cause: &KexCause,
     ) -> Result<Names, Error> {
-        let &Some(mut r) = &buffer.get(17..) else {
-            return Err(Error::Inconsistent);
-        };
+        let mut r = Decoder::new(buffer.get(17..).ok_or(Error::Inconsistent)?)?;
 
         // Key exchange
 
@@ -742,15 +762,11 @@ mod tests {
     fn wrong_guess_for_unknown_kex_is_ignored() {
         let first = Preferred::DEFAULT.kex[0];
         let buf = build_kexinit(
-            &[
-                "unknown-kex",
-                first.as_ref(),
-                "curve25519-sha256",
-            ],
+            &["unknown-kex", first.as_ref(), "curve25519-sha256"],
             true,
         );
-        let names = Server::read_kex(&buf, &Preferred::DEFAULT, None,
-            None, &KexCause::Initial).unwrap();
+        let names =
+            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
         assert_eq!(names.kex, first);
         assert!(names.ignore_guessed, "wrong guess must be ignored");
     }
@@ -760,8 +776,8 @@ mod tests {
     fn correct_guess_is_not_ignored() {
         let first = Preferred::DEFAULT.kex[0];
         let buf = build_kexinit(&[first.as_ref(), "curve25519-sha256"], true);
-        let names = Server::read_kex(&buf, &Preferred::DEFAULT, None,
-            None, &KexCause::Initial).unwrap();
+        let names =
+            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
         assert!(!names.ignore_guessed, "correct guess must be honored");
     }
 
@@ -769,9 +785,29 @@ mod tests {
     #[test]
     fn sntrup_openssh_alias_is_supported() {
         let buf = build_kexinit(&["sntrup761x25519-sha512@openssh.com"], false);
-        let names = Server::read_kex(&buf, &Preferred::DEFAULT, None,
-            None, &KexCause::Initial).unwrap();
+        let names =
+            Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
         assert_eq!(names.kex, kex::SNTRUP761X25519_SHA512_OPENSSH);
+    }
+
+    /// `POST_QUANTUM` takes a hybrid even when the peer lists it last, and refuses a peer without one.
+    #[test]
+    fn post_quantum_refuses_classical_kex() {
+        let read = |kex: &[&str]| {
+            Server::read_kex(
+                &build_kexinit(kex, false),
+                &Preferred::POST_QUANTUM,
+                None,
+                None,
+                &KexCause::Initial,
+            )
+        };
+        let names = read(&["curve25519-sha256", "mlkem768nistp256-sha256"]);
+        assert_eq!(
+            names.map(|n| n.kex).ok(),
+            Some(kex::MLKEM768NISTP256_SHA256)
+        );
+        assert!(read(&["curve25519-sha256", "ecdh-sha2-nistp384"]).is_err());
     }
 
     #[cfg(feature = "ml-kem")]
@@ -831,8 +867,8 @@ mod tests {
     #[test]
     fn certificate_ignored_when_not_advertised() {
         let buf = build_kexinit_keys(KEX_FIRST, &[ED25519_CERT, "ssh-ed25519"], false);
-        let names = Client::read_kex(&buf, &Preferred::DEFAULT, None,
-            None, &KexCause::Initial).unwrap();
+        let names =
+            Client::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
         assert!(!names.host_key_is_certificate);
         assert_eq!(names.key, Algorithm::Ed25519);
     }
@@ -965,7 +1001,10 @@ mod tests {
         let buf = build_kexinit_ciphers(
             KEX_FIRST,
             &["ssh-ed25519"],
-            [&["chacha20-poly1305@openssh.com"], &["aes256-gcm@openssh.com"]],
+            [
+                &["chacha20-poly1305@openssh.com"],
+                &["aes256-gcm@openssh.com"],
+            ],
             false,
         );
         let pref = Preferred::DEFAULT;
@@ -1046,8 +1085,7 @@ mod tests {
     #[test]
     fn rsa_certificate_variants_follow_preferences() {
         let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let rsa_key =
-            PrivateKey::random(&mut rand::rng(), Algorithm::Rsa { hash: None }).unwrap();
+        let rsa_key = PrivateKey::random(&mut rand::rng(), Algorithm::Rsa { hash: None }).unwrap();
         let cert = host_cert(&rsa_key, &ca);
         let keys = vec![rsa_key];
 

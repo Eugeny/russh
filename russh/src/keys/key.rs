@@ -13,7 +13,7 @@ use rand::rng;
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-use ssh_encoding::Decode;
+use ssh_encoding::{Decode, Decoder};
 use ssh_key::public::KeyData;
 #[cfg(feature = "ecdsa")]
 use ssh_key::EcdsaCurve;
@@ -26,9 +26,9 @@ pub trait PublicKeyExt {
 }
 
 impl PublicKeyExt for PublicKey {
-    fn decode(mut bytes: &[u8]) -> Result<PublicKey, Error> {
+    fn decode(bytes: &[u8]) -> Result<PublicKey, Error> {
         check_cert_nesting(bytes)?;
-        let key = KeyData::decode(&mut bytes)?;
+        let key = KeyData::decode(&mut Decoder::new(bytes)?)?;
         Ok(PublicKey::new(key, ""))
     }
 }
@@ -62,9 +62,9 @@ pub(crate) fn check_cert_nesting(blob: &[u8]) -> Result<(), ssh_key::Error> {
 }
 
 /// Parse a public key from a byte slice.
-pub fn parse_public_key(mut p: &[u8]) -> Result<PublicKey, Error> {
+pub fn parse_public_key(p: &[u8]) -> Result<PublicKey, Error> {
     check_cert_nesting(p)?;
-    Ok(ssh_key::public::KeyData::decode(&mut p)?.into())
+    Ok(ssh_key::public::KeyData::decode(&mut Decoder::new(p)?)?.into())
 }
 
 /// Obtain a cryptographic-safe random number generator.
@@ -125,6 +125,7 @@ mod private_key_with_hash_alg {
 pub use private_key_with_hash_alg::PrivateKeyWithHashAlg;
 
 pub const ALL_KEY_TYPES: &[Algorithm] = &[
+    #[cfg(feature = "dsa")]
     Algorithm::Dsa,
     #[cfg(feature = "ecdsa")]
     Algorithm::Ecdsa {
@@ -152,10 +153,20 @@ pub const ALL_KEY_TYPES: &[Algorithm] = &[
     #[cfg(feature = "ecdsa")]
     Algorithm::SkEcdsaSha2NistP256,
     Algorithm::SkEd25519,
+    Algorithm::MlDsa44Ed25519,
+    Algorithm::MlDsa87P384,
 ];
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn all_key_types_lists_dsa_only_with_feature() {
+        assert_eq!(
+            super::ALL_KEY_TYPES.contains(&ssh_key::Algorithm::Dsa),
+            cfg!(feature = "dsa")
+        );
+    }
+
     fn s(v: &mut Vec<u8>, b: &[u8]) {
         v.extend((b.len() as u32).to_be_bytes());
         v.extend(b);

@@ -7,7 +7,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
 use russh::{Disconnect, client, server};
 use signature::Verifier;
-use ssh_encoding::Decode;
+use ssh_encoding::{Decode, Decoder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SSH_AGENT_SUCCESS: u8 = 6;
@@ -63,7 +63,7 @@ async fn agent_session_bind_uses_the_verified_initial_kex_tuple() {
             let frame_len = fake_agent.read_u32().await.unwrap() as usize;
             let mut frame = vec![0; frame_len];
             fake_agent.read_exact(&mut frame).await.unwrap();
-            let mut frame = frame.as_slice();
+            let mut frame = Decoder::new(frame.as_slice()).unwrap();
 
             assert_eq!(u8::decode(&mut frame).unwrap(), SSH_AGENTC_EXTENSION);
             assert_eq!(
@@ -74,12 +74,12 @@ async fn agent_session_bind_uses_the_verified_initial_kex_tuple() {
             let session_id = Vec::<u8>::decode(&mut frame).unwrap();
             let signature_blob = Vec::<u8>::decode(&mut frame).unwrap();
             assert_eq!(u8::decode(&mut frame).unwrap(), u8::from(forwarding));
-            assert!(frame.is_empty());
+            assert!(frame.is_finished());
 
             assert_eq!(host_key_blob, expected_key.to_bytes().unwrap());
-            let mut signature_reader = signature_blob.as_slice();
+            let mut signature_reader = Decoder::new(signature_blob.as_slice()).unwrap();
             let signature = ssh_key::Signature::decode(&mut signature_reader).unwrap();
-            assert!(signature_reader.is_empty());
+            assert!(signature_reader.is_finished());
             Verifier::verify(&expected_key, &session_id, &signature).unwrap();
 
             fake_agent

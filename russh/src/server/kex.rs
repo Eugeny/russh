@@ -6,7 +6,7 @@ use client::GexParams;
 use log::debug;
 #[cfg(feature = "dh-group")]
 use num_bigint::BigUint;
-use ssh_encoding::Encode;
+use ssh_encoding::{Decoder, Encode};
 use ssh_key::Algorithm;
 
 use super::*;
@@ -219,7 +219,7 @@ impl ServerKex {
                 }
 
                 #[allow(clippy::indexing_slicing)] // length checked
-                let mut r = &input.buffer[1..];
+                let mut r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
                 let gex_params = GexParams::decode(&mut r)?;
                 ensure_end(&r)?;
                 debug!("client requests a gex group: {gex_params:?}");
@@ -284,7 +284,7 @@ impl ServerKex {
                 }
 
                 #[allow(clippy::indexing_slicing)] // length checked
-                let mut r = &input.buffer[1..];
+                let mut r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
 
                 self.exchange
                     .client_ephemeral
@@ -423,7 +423,7 @@ impl ServerKex {
                     return Err(Error::Kex.into());
                 }
                 #[allow(clippy::indexing_slicing, reason = "checked")]
-                let r = &input.buffer[1..];
+                let r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
                 ensure_end(&r)?;
 
                 debug!("new keys received");
