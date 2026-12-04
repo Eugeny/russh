@@ -310,7 +310,12 @@ impl ClientKex {
                 let server_host_key_blob = Bytes::decode(r)?;
                 let server_host_certificate = if names.host_key_is_certificate {
                     crate::keys::key::check_cert_nesting(&server_host_key_blob)?;
-                    Some(Certificate::from_bytes(&server_host_key_blob)?)
+                    let certificate = Certificate::from_bytes(&server_host_key_blob)?;
+                    if !certificate.cert_type().is_host() {
+                        debug!("server presented a non-host certificate as its host key");
+                        return Err(Error::UnknownKey);
+                    }
+                    Some(certificate)
                 } else {
                     None
                 };
