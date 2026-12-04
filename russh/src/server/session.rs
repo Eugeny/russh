@@ -1232,6 +1232,23 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn announce_host_keys(&mut self) -> Result<(), Error> {
+        if self.common.config.keys.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mut enc) = self.common.encrypted {
+            push_packet!(enc.write, {
+                msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
+                "hostkeys-00@openssh.com".encode(&mut enc.write)?;
+                0u8.encode(&mut enc.write)?;
+                for key in &self.common.config.keys {
+                    key.public_key().to_bytes()?.encode(&mut enc.write)?;
+                }
+            })
+        }
+        Ok(())
+    }
+
     /// Ping the client to verify there is still connectivity.
     pub fn keepalive_request(&mut self) -> Result<(), Error> {
         let want_reply = u8::from(true);

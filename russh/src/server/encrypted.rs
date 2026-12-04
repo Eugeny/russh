@@ -153,6 +153,7 @@ impl Session {
                         .init_compress(self.common.packet_writer.compress());
                 }
                 enc.state = EncryptedState::Authenticated;
+                map_err!(self.announce_host_keys())?;
                 self.server_read_authenticated(handler, *msg, &mut r).await
             }
             (EncryptedState::Authenticated, Some((msg, r))) => {

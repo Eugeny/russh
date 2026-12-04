@@ -934,6 +934,7 @@ pub(crate) mod raw_no_crypto {
     pub(crate) const MSG_USERAUTH_REQUEST: u8 = 50;
     pub(crate) const MSG_USERAUTH_FAILURE: u8 = 51;
     pub(crate) const MSG_USERAUTH_SUCCESS: u8 = 52;
+    pub(crate) const MSG_GLOBAL_REQUEST: u8 = 80;
     pub(crate) const MSG_CHANNEL_OPEN: u8 = 90;
     pub(crate) const MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
     pub(crate) const MSG_CHANNEL_REQUEST: u8 = 98;
@@ -1066,7 +1067,10 @@ pub(crate) mod raw_no_crypto {
             push_u32(&mut open, 32 * 1024);
             self.send_packet(&open).await?;
 
-            let confirmation = read_packet(&mut self.stream).await?;
+            let mut confirmation = read_packet(&mut self.stream).await?;
+            while confirmation.first() == Some(&MSG_GLOBAL_REQUEST) {
+                confirmation = read_packet(&mut self.stream).await?;
+            }
             assert_eq!(confirmation.first(), Some(&MSG_CHANNEL_OPEN_CONFIRMATION));
             Ok(BigEndian::read_u32(&confirmation[5..9]))
         }
