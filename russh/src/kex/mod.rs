@@ -21,6 +21,7 @@ mod ecdh_nistp;
 mod hybrid_mlkem;
 #[cfg(feature = "sntrup")]
 mod hybrid_sntrup;
+mod hybrid_mlkem_nistp;
 mod none;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ use enum_dispatch::enum_dispatch;
 use hybrid_mlkem::MlKem768X25519KexType;
 #[cfg(feature = "sntrup")]
 use hybrid_sntrup::Sntrup761X25519KexType;
+use hybrid_mlkem_nistp::{MlKem1024NistP384KexType, MlKem768NistP256KexType};
 use p256::NistP256;
 use p384::NistP384;
 use p521::NistP521;
@@ -152,6 +154,8 @@ pub(crate) enum KexAlgorithm {
     MlKem768X25519Kex(hybrid_mlkem::MlKem768X25519Kex),
     #[cfg(feature = "sntrup")]
     Sntrup761X25519Kex(hybrid_sntrup::Sntrup761X25519Kex),
+    MlKem768NistP256Kex(hybrid_mlkem_nistp::MlKemNistPKex<ml_kem::MlKem768, NistP256, Sha256>),
+    MlKem1024NistP384Kex(hybrid_mlkem_nistp::MlKemNistPKex<ml_kem::MlKem1024, NistP384, Sha384>),
     None(none::NoneKexAlgorithm),
 }
 
@@ -259,6 +263,10 @@ pub const SNTRUP761X25519_SHA512: Name = Name("sntrup761x25519-sha512");
 #[cfg(feature = "sntrup")]
 /// `sntrup761x25519-sha512@openssh.com`.
 pub const SNTRUP761X25519_SHA512_OPENSSH: Name = Name("sntrup761x25519-sha512@openssh.com");
+/// `mlkem768nistp256-sha256` (RFC 10042)
+pub const MLKEM768NISTP256_SHA256: Name = Name("mlkem768nistp256-sha256");
+/// `mlkem1024nistp384-sha384` (RFC 10042)
+pub const MLKEM1024NISTP384_SHA384: Name = Name("mlkem1024nistp384-sha384");
 /// `diffie-hellman-group-exchange-sha1`.
 pub const DH_GEX_SHA1: Name = Name("diffie-hellman-group-exchange-sha1");
 /// `diffie-hellman-group-exchange-sha256`.
@@ -310,6 +318,8 @@ const _ECDH_SHA2_NISTP521: EcdhNistP521KexType = EcdhNistP521KexType {};
 const _MLKEM768X25519_SHA256: MlKem768X25519KexType = MlKem768X25519KexType {};
 #[cfg(feature = "sntrup")]
 const _SNTRUP761X25519_SHA512: Sntrup761X25519KexType = Sntrup761X25519KexType {};
+const _MLKEM768NISTP256_SHA256: MlKem768NistP256KexType = MlKem768NistP256KexType {};
+const _MLKEM1024NISTP384_SHA384: MlKem1024NistP384KexType = MlKem1024NistP384KexType {};
 const _NONE: none::NoneKexType = none::NoneKexType {};
 
 pub const ALL_KEX_ALGORITHMS: &[&Name] = &[
@@ -318,6 +328,8 @@ pub const ALL_KEX_ALGORITHMS: &[&Name] = &[
     &SNTRUP761X25519_SHA512,
     #[cfg(feature = "sntrup")]
     &SNTRUP761X25519_SHA512_OPENSSH,
+    &MLKEM768NISTP256_SHA256,
+    &MLKEM1024NISTP384_SHA384,
     &CURVE25519,
     &CURVE25519_PRE_RFC_8731,
     &DH_GEX_SHA1,
@@ -343,6 +355,8 @@ pub(crate) static KEXES: LazyLock<HashMap<&'static Name, &(dyn KexType + Send + 
         h.insert(&SNTRUP761X25519_SHA512, &_SNTRUP761X25519_SHA512);
         #[cfg(feature = "sntrup")]
         h.insert(&SNTRUP761X25519_SHA512_OPENSSH, &_SNTRUP761X25519_SHA512);
+        h.insert(&MLKEM768NISTP256_SHA256, &_MLKEM768NISTP256_SHA256);
+        h.insert(&MLKEM1024NISTP384_SHA384, &_MLKEM1024NISTP384_SHA384);
         h.insert(&CURVE25519, &_CURVE25519);
         h.insert(&CURVE25519_PRE_RFC_8731, &_CURVE25519);
         h.insert(&DH_GEX_SHA1, &_DH_GEX_SHA1);
