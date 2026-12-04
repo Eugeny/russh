@@ -101,6 +101,8 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 
 **Recommended**
 
+- `ssh-mldsa44-ed25519` (post-quantum hybrid, requires the `mldsa44-ed25519` feature)
+- `ssh-mldsa87-p384` (post-quantum hybrid, requires the `mldsa87-p384` feature)
 - `ssh-ed25519`
 - `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`
 - `rsa-sha2-256`, `rsa-sha2-512`

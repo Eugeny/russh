@@ -118,6 +118,10 @@ aws-lc-rs = ["dep:aws-lc-rs"] # Default crypto backend.
 des = ["dep:des"]
 # Danger: DSA algorithm is insecure.
 dsa = ["ssh-key/dsa"]
+# ssh-mldsa44-ed25519 host and user keys (post-quantum hybrid). Off by default: adds `ml-dsa`.
+mldsa44-ed25519 = ["ssh-key/mldsa44-ed25519"]
+# ssh-mldsa87-p384 host and user keys (post-quantum hybrid). Off by default: adds `ml-dsa`.
+mldsa87-p384 = ["ssh-key/mldsa87-p384"]
 ring = ["dep:ring"]                           # Alternative crypto backend.
 rsa = ["dep:rsa", "dep:pkcs1", "ssh-key/rsa"]
 serde = ["ssh-key/serde"]

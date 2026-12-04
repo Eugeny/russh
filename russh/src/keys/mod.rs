@@ -379,6 +379,82 @@ QR+u0AypRPmzHnOPAAAAEXJvb3RAMTQwOTExNTQ5NDBkAQ==
         decode_secret_key(ED25519_AESCTR_KEY, Some("test")).unwrap();
     }
 
+    // `ssh-keygen -t mldsa44-ed25519 -N blabla` from OpenSSH_10.6p2
+    #[cfg(feature = "mldsa44-ed25519")]
+    const MLDSA44_ED25519_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
+ITtbAbZimF3Cd1tkmIgUaMS6o=
+-----END OPENSSH PRIVATE KEY-----";
+
+    #[test]
+    #[cfg(feature = "mldsa44-ed25519")]
+    fn test_decode_mldsa44_ed25519_secret_key() {
+        let key = decode_secret_key(MLDSA44_ED25519_KEY, Some("blabla")).unwrap();
+        assert_eq!(key.algorithm(), Algorithm::MlDsa44Ed25519);
+        // `ssh-keygen -lf` of the matching public key
+        assert_eq!(
+            key.public_key().fingerprint(HashAlg::Sha256).to_string(),
+            "SHA256:cPdVT6NYWwznHEyl1S94AwP9wmG77duJ1FDof4Zl8Ho"
+        );
+
+        let signature: ssh_key::Signature = signature::Signer::try_sign(&key, b"data").unwrap();
+        assert!(signature::Verifier::verify(key.public_key(), b"data", &signature).is_ok());
+    }
+
     // Key from RFC 8410 Section 10.3. This is a key using PrivateKeyInfo structure.
     const RFC8410_ED25519_PRIVATE_ONLY_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
