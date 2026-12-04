@@ -34,8 +34,10 @@ impl KeyStore {
     }
 }
 
-#[derive(Clone)]
-struct Lock(Arc<RwLock<CryptoVec>>);
+/// The lock password (empty when unlocked), and the number of consecutive
+/// failed unlock attempts
+#[derive(Clone, Default)]
+struct Lock(Arc<RwLock<CryptoVec>>, Arc<tokio::sync::Mutex<u32>>);
 
 #[allow(missing_docs)]
 #[derive(Debug)]
@@ -74,7 +76,7 @@ where
     A: Agent + Send + Sync + 'static,
 {
     let keys = KeyStore(Arc::new(RwLock::new(HashMap::new())));
-    let lock = Lock(Arc::new(RwLock::new(CryptoVec::new())));
+    let lock = Lock::default();
     while let Some(Ok(stream)) = listener.next().await {
         russh_util::runtime::spawn(
             (Connection {
@@ -220,9 +222,15 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
             Some((&23, r)) if is_locked && agentref.confirm_request(MessageType::Unlock).await => {
                 let mut r = Decoder::new(r)?;
                 // unlock
+                // Held across the delay, so that attempts are throttled
+                // across all connections and not per connection
+                let mut failures = self.lock.1.lock().await;
                 if let Ok(true) = self.unlock(&mut r) {
+                    *failures = 0;
                     writebuf.push(msg::SUCCESS)
                 } else {
+                    *failures = (*failures + 1).min(100);
+                    tokio::time::sleep(Duration::from_millis(100) * *failures).await;
                     writebuf.push(msg::FAILURE)
                 }
             }
@@ -251,7 +259,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
         let mut lock = self.lock.0.write().or(Err(Error::AgentFailure))?;
         // Two LOCK requests can both pass `confirm_request`. The second must
         // not append to the stored password
-        if !lock.is_empty() {
+        // An empty password would leave the agent unlocked
+        if !lock.is_empty() || password.is_empty() {
             return Err(Error::AgentFailure);
         }
         lock.extend(&password);
@@ -261,7 +270,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
     fn unlock<R: Reader>(&self, r: &mut Decoder<R>) -> Result<bool, Error> {
         let password = Bytes::decode(r)?;
         let mut lock = self.lock.0.write().or(Err(Error::AgentFailure))?;
-        if bool::from(lock[..].ct_eq(&password)) {
+        // Another connection may have unlocked the agent while this attempt
+        // was waiting its turn
+        if !lock.is_empty() && bool::from(lock[..].ct_eq(&password)) {
             lock.clear();
             Ok(true)
         } else {
@@ -406,9 +417,7 @@ mod tests {
         runtime.block_on(async {
             let (server, mut client) = tokio::io::duplex(64);
             let connection = Connection {
-                lock: Lock(std::sync::Arc::new(std::sync::RwLock::new(
-                    crate::CryptoVec::new(),
-                ))),
+                lock: Lock::default(),
                 keys: KeyStore(std::sync::Arc::new(std::sync::RwLock::new(
                     std::collections::HashMap::new(),
                 ))),
@@ -437,9 +446,7 @@ mod tests {
 
         let (server, _client) = tokio::io::duplex(64);
         let connection = Connection {
-            lock: Lock(std::sync::Arc::new(std::sync::RwLock::new(
-                crate::CryptoVec::new(),
-            ))),
+            lock: Lock::default(),
             keys: KeyStore(std::sync::Arc::new(std::sync::RwLock::new(
                 std::collections::HashMap::new(),
             ))),
@@ -471,9 +478,7 @@ mod tests {
 
         let (server, _client) = tokio::io::duplex(64);
         let mut connection = Connection {
-            lock: Lock(std::sync::Arc::new(std::sync::RwLock::new(
-                crate::CryptoVec::new(),
-            ))),
+            lock: Lock::default(),
             keys: KeyStore(std::sync::Arc::new(std::sync::RwLock::new(
                 std::collections::HashMap::new(),
             ))),
@@ -558,9 +563,7 @@ mod tests {
 
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let lock = Lock(std::sync::Arc::new(std::sync::RwLock::new(
-            crate::CryptoVec::new(),
-        )));
+        let lock = Lock::default();
         let (server, _client) = tokio::io::duplex(64);
         let connection = Connection {
             lock: lock.clone(),
@@ -632,9 +635,7 @@ mod tests {
 
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let lock = Lock(std::sync::Arc::new(std::sync::RwLock::new(
-            crate::CryptoVec::new(),
-        )));
+        let lock = Lock::default();
         let (server, _client) = tokio::io::duplex(64);
         let mut connection = Connection {
             lock: lock.clone(),
@@ -679,9 +680,7 @@ mod tests {
 
         let (server, _client) = tokio::io::duplex(64);
         let connection = Connection {
-            lock: Lock(std::sync::Arc::new(std::sync::RwLock::new(
-                crate::CryptoVec::new(),
-            ))),
+            lock: Lock::default(),
             keys: KeyStore(std::sync::Arc::new(std::sync::RwLock::new(
                 std::collections::HashMap::new(),
             ))),
@@ -701,5 +700,47 @@ mod tests {
                 .is_err()
         );
         assert_eq!(&connection.lock.0.read().unwrap()[..], b"pw");
+    }
+
+    #[tokio::test]
+    async fn empty_lock_password_is_rejected_and_failed_unlocks_are_delayed() {
+        use ssh_encoding::Encode;
+
+        use super::msg;
+
+        let (server, _client) = tokio::io::duplex(64);
+        let mut connection = Connection {
+            lock: Lock::default(),
+            keys: KeyStore(std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            ))),
+            agent: Some(()),
+            s: server,
+            buf: Vec::new(),
+        };
+        let mut request = async |kind: u8, password: &[u8]| {
+            connection.buf = vec![kind];
+            password.encode(&mut connection.buf).unwrap();
+            let mut writebuf = Vec::new();
+            let start = std::time::Instant::now();
+            connection.respond(&mut writebuf).await.unwrap();
+            (writebuf[4], start.elapsed())
+        };
+        let delay = std::time::Duration::from_millis(100);
+
+        assert_eq!(request(22, b"").await.0, msg::FAILURE);
+        assert_eq!(request(11, b"").await.0, msg::IDENTITIES_ANSWER);
+
+        assert_eq!(request(22, b"pw").await.0, msg::SUCCESS);
+        let (reply, elapsed) = request(23, b"no").await;
+        assert_eq!(reply, msg::FAILURE);
+        assert!(elapsed >= delay);
+        let (reply, elapsed) = request(23, b"no").await;
+        assert_eq!(reply, msg::FAILURE);
+        assert!(elapsed >= delay * 2);
+        let (reply, elapsed) = request(23, b"pw").await;
+        assert_eq!(reply, msg::SUCCESS);
+        assert!(elapsed < delay);
+        assert_eq!(request(11, b"").await.0, msg::IDENTITIES_ANSWER);
     }
 }
