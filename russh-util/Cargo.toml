@@ -18,4 +18,4 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4.43"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "rt"] }
+tokio = { workspace = true, features = ["io-util", "rt"] }

@@ -20,51 +20,51 @@ name = "ciphers"
 harness = false
 
 [dependencies]
-aes.workspace = true
+aes = { workspace = true, optional = true }
 aws-lc-rs = { version = "1.16.2", optional = true, default-features = false, features = [
     "alloc",
     "aws-lc-sys",
 ] }
 bitflags = "2.0"
-block-padding = { version = "0.4" }
+block-padding = { version = "0.4", optional = true }
 byteorder.workspace = true
 bytes.workspace = true
-cbc = { version = "0.2" }
-cipher = "0.5.1" # only pinned due to a cargo-minimal-versions failure in 0.5.0
+cbc = { version = "0.2", optional = true }
+cipher = { version = "0.5.1", optional = true } # only pinned due to a cargo-minimal-versions failure in 0.5.0
 criterion = { version = "0.7", optional = true, features = ["html_reports"] }
-crypto-bigint = { version = "0.7.3", features = ["alloc"] }
-ctr = "0.10"
+crypto-bigint = { version = "0.7.3", features = ["alloc"], optional = true }
+ctr = { version = "0.10", optional = true }
 curve25519-dalek = "5"
 data-encoding = "2.3"
 delegate.workspace = true
 der = "0.8"
 des = { version = "0.9", optional = true }
 digest.workspace = true
-ecdsa = "0.17"
+ecdsa = { version = "0.17", optional = true }
 ed25519-dalek = { version = "3", features = ["alloc", "rand_core", "pkcs8"] }
-elliptic-curve = { version = "0.14", features = ["ecdh"] }
+elliptic-curve = { version = "0.14", features = ["ecdh"], optional = true }
 enum_dispatch = "0.3.13"
 flate2 = { version = "1.0.15", optional = true }
 futures.workspace = true
 getrandom = { version = "0.4", features = ["wasm_js"] }
-ghash = "0.6.0" # only pinned due to a cargo-minimal-versions failure in 0.6.0-rc.3
+ghash = { version = "0.6.0", optional = true } # only pinned due to a cargo-minimal-versions failure in 0.6.0-rc.3
 hex-literal = "1"
-hmac.workspace = true
-inout = { version = "0.2" }
-keccak = "0.2.0"
+hmac = { workspace = true, optional = true }
+inout = { version = "0.2", optional = true }
+keccak = { version = "0.2.0", optional = true }
 log.workspace = true
-md5 = "0.8"
-ml-kem = { version = "0.3", features = ["zeroize"] }
-module-lattice = "0.2"
-num-bigint = { version = "0.5", features = ["rand_0_10"] }
-p256 = { version = "0.14", features = ["ecdh"] }
-p384 = { version = "0.14", features = ["ecdh"] }
-p521 = { version = "0.14", features = ["ecdh"] }
-pbkdf2 = "0.13"
+md5 = { version = "0.8", optional = true }
+ml-kem = { version = "0.3", features = ["zeroize"], optional = true }
+module-lattice = { version = "0.2", optional = true }
+num-bigint = { version = "0.5", features = ["rand_0_10"], optional = true }
+p256 = { version = "0.14", features = ["ecdh"], optional = true }
+p384 = { version = "0.14", features = ["ecdh"], optional = true }
+p521 = { version = "0.14", features = ["ecdh"], optional = true }
+pbkdf2 = { version = "0.13", optional = true }
 pkcs1 = { version = "0.8", optional = true }
-pkcs5 = "0.8"
-pkcs8 = { version = "0.11", features = ["encryption", "std"] }
-polyval = "0.7.1" # only pinned due to a cargo-minimal-versions failure in 0.7.0
+pkcs5 = { version = "0.8", optional = true }
+pkcs8 = { version = "0.11", features = ["std"] }
+polyval = { version = "0.7.1", optional = true } # only pinned due to a cargo-minimal-versions failure in 0.7.0
 rand.workspace = true
 rand_core = { version = "0.10.0" }
 ring = { version = "0.17.14", optional = true }
@@ -73,12 +73,12 @@ russh-cryptovec = { version = "0.62.0", path = "../cryptovec", features = [
     "ssh-encoding",
 ] }
 russh-util = { version = "0.52.0", path = "../russh-util" }
-salsa20 = "0.11.0"
-scrypt = "0.12.0"
-sec1 = { version = "0.8", features = ["der"] }
-sha1.workspace = true
+salsa20 = { version = "0.11.0", optional = true }
+scrypt = { version = "0.12.0", optional = true }
+sec1 = { version = "0.8", features = ["der"], optional = true }
+sha1 = { workspace = true, optional = true }
 sha2.workspace = true
-sha3 = "0.12.0"
+sha3 = { version = "0.12.0", optional = true }
 sntrup-kem = { version = "=0.1.0-rc.0", features = ["force-scalar"], optional = true }
 signature.workspace = true
 spki = "0.8"
@@ -88,7 +88,7 @@ subtle = "2.4"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 typenum = "1.17"
-universal-hash = "0.6.1" # only pinned due to a cargo-minimal-versions failure in 0.6.0
+universal-hash = { version = "0.6.1", optional = true } # only pinned due to a cargo-minimal-versions failure in 0.6.0
 zeroize = "1.7"
 
 [dev-dependencies]
@@ -111,24 +111,99 @@ tokio = { workspace = true, features = [
 ] }
 
 [features]
-default = ["flate2", "aws-lc-rs", "rsa"]
+default = [
+    "flate2",
+    "aws-lc-rs",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+]
 # Crypto backends: enable at least one of `aws-lc-rs` or `ring`.
 aws-lc-rs = ["dep:aws-lc-rs"] # Default crypto backend.
-# Danger: 3DES cipher is insecure.
-des = ["dep:des"]
-# Danger: DSA algorithm is insecure.
-dsa = ["ssh-key/dsa"]
-ring = ["dep:ring"]                           # Alternative crypto backend.
-rsa = ["dep:rsa", "dep:pkcs1", "ssh-key/rsa"]
+ring = ["dep:ring"]           # Alternative crypto backend.
 serde = ["ssh-key/serde"]
-# sntrup761x25519-sha512 key exchange. Off by default: `sntrup-kem` is a pre-release.
-sntrup = ["dep:sntrup-kem"]
+
+# Algorithms. All but the insecure and pre-release ones are on by default.
+cipher-aes-cbc = ["dep:aes", "dep:cbc", "dep:cipher", "dep:block-padding", "dep:inout", "dep:hmac"]
+cipher-aes-ctr = ["dep:aes", "dep:ctr", "dep:cipher", "dep:inout", "dep:hmac"]
+cipher-aes-gcm = []
+# Danger: 3DES cipher is insecure.
+cipher-3des = ["dep:des", "cipher-aes-cbc"]
+kex-dh = ["dep:num-bigint"]
+kex-ecdh = ["dep:elliptic-curve", "dep:p256", "dep:p384", "dep:p521"]
+kex-mlkem = ["dep:ml-kem", "dep:module-lattice", "dep:sha3", "dep:keccak"]
+kex-mlkem-nistp = [
+    "dep:ml-kem",
+    "dep:module-lattice",
+    "dep:sha3",
+    "dep:keccak",
+    "dep:elliptic-curve",
+    "dep:p256",
+    "dep:p384",
+]
+# Off by default: `sntrup-kem` is a pre-release.
+kex-sntrup = ["dep:sntrup-kem"]
+key-ecdsa = [
+    "dep:crypto-bigint",
+    "dep:ecdsa",
+    "dep:elliptic-curve",
+    "dep:p256",
+    "dep:p384",
+    "dep:p521",
+    "dep:sec1",
+    "ssh-key/p256",
+    "ssh-key/p384",
+    "ssh-key/p521",
+]
+key-mldsa = ["ssh-key/mldsa44-ed25519", "ssh-key/mldsa87-p384"]
+# `ssh-key/sha1` for `ssh-rsa` signatures.
+key-rsa = ["dep:rsa", "dep:pkcs1", "dep:crypto-bigint", "ssh-key/rsa", "ssh-key/sha1"]
+# Danger: DSA algorithm is insecure.
+key-dsa = ["ssh-key/dsa"]
+hash-sha1 = ["dep:sha1", "dep:hmac"]
+
+# Passphrase-encrypted OpenSSH/PKCS#8 keys and PuTTY PPK files.
+key-encryption = [
+    "dep:aes",
+    "dep:block-padding",
+    "dep:cbc",
+    "dep:cipher",
+    "dep:ctr",
+    "dep:ghash",
+    "dep:inout",
+    "dep:md5",
+    "dep:pbkdf2",
+    "dep:pkcs5",
+    "dep:polyval",
+    "dep:salsa20",
+    "dep:scrypt",
+    "dep:universal-hash",
+    "pkcs8/encryption",
+    "ssh-key/encryption",
+    "ssh-key/ppk",
+]
+
+# Pre-rename aliases.
+des = ["cipher-3des"]
+dsa = ["key-dsa"]
+rsa = ["key-rsa"]
+sntrup = ["kex-sntrup"]
+
 _bench = ["dep:criterion"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = [
     "io-util",
-    "rt-multi-thread",
+    "rt",
     "time",
     "net",
 ] }

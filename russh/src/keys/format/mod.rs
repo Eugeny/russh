@@ -1,6 +1,8 @@
 use std::io::Write;
 
-use data_encoding::{BASE64_MIME, HEXLOWER_PERMISSIVE};
+#[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
+use data_encoding::HEXLOWER_PERMISSIVE;
+use data_encoding::BASE64_MIME;
 use ssh_key::PrivateKey;
 
 use super::is_base64_char;
@@ -13,13 +15,17 @@ mod tests;
 
 pub use self::openssh::*;
 
+#[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
 pub mod pkcs5;
+#[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
 pub use self::pkcs5::*;
 
 pub mod pkcs8;
 
+#[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
 const AES_128_CBC: &str = "DEK-Info: AES-128-CBC,";
 
+#[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
 #[derive(Clone, Copy, Debug)]
 /// AES encryption key.
 pub enum Encryption {
@@ -31,9 +37,10 @@ pub enum Encryption {
 
 #[derive(Clone, Debug)]
 enum Format {
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     Rsa,
     Openssh,
+    #[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
     Pkcs5Encrypted(Encryption),
     Pkcs8Encrypted,
     Pkcs8,
@@ -43,7 +50,10 @@ enum Format {
 /// password.
 pub fn decode_secret_key(secret: &str, password: Option<&str>) -> Result<PrivateKey, Error> {
     if secret.trim().starts_with("PuTTY-User-Key-File-") {
+        #[cfg(feature = "key-encryption")]
         return Ok(PrivateKey::from_ppk(secret, password.map(Into::into))?);
+        #[cfg(not(feature = "key-encryption"))]
+        return Err(Error::CouldNotReadKey);
     }
     let mut format = None;
     let secret = {
@@ -56,27 +66,30 @@ pub fn decode_secret_key(secret: &str, password: Option<&str>) -> Result<Private
                 }
                 if l.chars().all(is_base64_char) {
                     sec.push_str(l)
-                } else if l.starts_with(AES_128_CBC) {
-                    let iv_: Vec<u8> =
-                        HEXLOWER_PERMISSIVE.decode(l.split_at(AES_128_CBC.len()).1.as_bytes())?;
-                    if iv_.len() != 16 {
-                        return Err(Error::CouldNotReadKey);
+                } else {
+                    #[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
+                    if l.starts_with(AES_128_CBC) {
+                        let iv_: Vec<u8> = HEXLOWER_PERMISSIVE
+                            .decode(l.split_at(AES_128_CBC.len()).1.as_bytes())?;
+                        if iv_.len() != 16 {
+                            return Err(Error::CouldNotReadKey);
+                        }
+                        let mut iv = [0; 16];
+                        iv.clone_from_slice(&iv_);
+                        format = Some(Format::Pkcs5Encrypted(Encryption::Aes128Cbc(iv)));
                     }
-                    let mut iv = [0; 16];
-                    iv.clone_from_slice(&iv_);
-                    format = Some(Format::Pkcs5Encrypted(Encryption::Aes128Cbc(iv)))
                 }
             }
             if l == "-----BEGIN OPENSSH PRIVATE KEY-----" {
                 started = true;
                 format = Some(Format::Openssh);
             } else if l == "-----BEGIN RSA PRIVATE KEY-----" {
-                #[cfg(feature = "rsa")]
+                #[cfg(feature = "key-rsa")]
                 {
                     started = true;
                     format = Some(Format::Rsa);
                 }
-                #[cfg(not(feature = "rsa"))]
+                #[cfg(not(feature = "key-rsa"))]
                 {
                     return Err(Error::UnsupportedKeyType {
                         key_type_string: "RSA".to_string(),
@@ -97,8 +110,9 @@ pub fn decode_secret_key(secret: &str, password: Option<&str>) -> Result<Private
     let secret = BASE64_MIME.decode(secret.as_bytes())?;
     match format {
         Some(Format::Openssh) => decode_openssh(&secret, password),
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "key-rsa")]
         Some(Format::Rsa) => Ok(decode_rsa_pkcs1_der(&secret)?.into()),
+        #[cfg(all(feature = "key-rsa", feature = "key-encryption"))]
         Some(Format::Pkcs5Encrypted(enc)) => decode_pkcs5(&secret, password, enc),
         Some(Format::Pkcs8Encrypted) | Some(Format::Pkcs8) => {
             self::pkcs8::decode_pkcs8(&secret, password.map(|x| x.as_bytes()))
@@ -115,6 +129,7 @@ pub fn encode_pkcs8_pem<W: Write>(key: &PrivateKey, mut w: W) -> Result<(), Erro
     Ok(())
 }
 
+#[cfg(feature = "key-encryption")]
 pub fn encode_pkcs8_pem_encrypted<W: Write>(
     key: &PrivateKey,
     pass: &[u8],
@@ -128,7 +143,7 @@ pub fn encode_pkcs8_pem_encrypted<W: Write>(
     Ok(())
 }
 
-#[cfg(feature = "rsa")]
+#[cfg(feature = "key-rsa")]
 fn decode_rsa_pkcs1_der(secret: &[u8]) -> Result<ssh_key::private::RsaKeypair, Error> {
     use std::convert::TryInto;
 

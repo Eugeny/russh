@@ -17,10 +17,13 @@
 //! This module exports kex algorithm names for use with [Preferred].
 mod curve25519;
 pub mod dh;
+#[cfg(feature = "kex-ecdh")]
 mod ecdh_nistp;
+#[cfg(feature = "kex-mlkem")]
 mod hybrid_mlkem;
+#[cfg(feature = "kex-mlkem-nistp")]
 mod hybrid_mlkem_nistp;
-#[cfg(feature = "sntrup")]
+#[cfg(feature = "kex-sntrup")]
 mod hybrid_sntrup;
 mod none;
 use std::cell::RefCell;
@@ -32,23 +35,29 @@ use std::sync::LazyLock;
 use curve25519::Curve25519KexType;
 use delegate::delegate;
 use dh::groups::DhGroup;
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
+use dh::{DhGexSha1KexType, DhGroup1Sha1KexType, DhGroup14Sha1KexType};
+#[cfg(feature = "kex-dh")]
 use dh::{
-    DhGexSha1KexType, DhGexSha256KexType, DhGroup1Sha1KexType, DhGroup14Sha1KexType,
-    DhGroup14Sha256KexType, DhGroup15Sha512KexType, DhGroup16Sha512KexType, DhGroup17Sha512KexType,
-    DhGroup18Sha512KexType,
+    DhGexSha256KexType, DhGroup14Sha256KexType, DhGroup15Sha512KexType, DhGroup16Sha512KexType,
+    DhGroup17Sha512KexType, DhGroup18Sha512KexType,
 };
 use digest::Digest;
+#[cfg(feature = "kex-ecdh")]
 use ecdh_nistp::{EcdhNistP256KexType, EcdhNistP384KexType, EcdhNistP521KexType};
 use enum_dispatch::enum_dispatch;
+#[cfg(feature = "kex-mlkem")]
 use hybrid_mlkem::MlKem768X25519KexType;
+#[cfg(feature = "kex-mlkem-nistp")]
 use hybrid_mlkem_nistp::{MlKem1024NistP384KexType, MlKem768NistP256KexType};
-#[cfg(feature = "sntrup")]
+#[cfg(feature = "kex-sntrup")]
 use hybrid_sntrup::Sntrup761X25519KexType;
+#[cfg(feature = "kex-ecdh")]
 use p256::NistP256;
+#[cfg(feature = "kex-ecdh")]
 use p384::NistP384;
+#[cfg(feature = "kex-ecdh")]
 use p521::NistP521;
-use sha1::Sha1;
-use sha2::{Sha256, Sha384, Sha512};
 use ssh_encoding::{Encode, Writer};
 use ssh_key::{Certificate, PublicKey};
 
@@ -144,18 +153,31 @@ pub(crate) enum KexProgress<T> {
 
 #[enum_dispatch(KexAlgorithmImplementor)]
 pub(crate) enum KexAlgorithm {
-    DhGroupKexSha1(dh::DhGroupKex<Sha1>),
-    DhGroupKexSha256(dh::DhGroupKex<Sha256>),
-    DhGroupKexSha512(dh::DhGroupKex<Sha512>),
+    #[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
+    DhGroupKexSha1(dh::DhGroupKex<sha1::Sha1>),
+    #[cfg(feature = "kex-dh")]
+    DhGroupKexSha256(dh::DhGroupKex<sha2::Sha256>),
+    #[cfg(feature = "kex-dh")]
+    DhGroupKexSha512(dh::DhGroupKex<sha2::Sha512>),
     Curve25519Kex(curve25519::Curve25519Kex),
-    EcdhNistP256Kex(ecdh_nistp::EcdhNistPKex<NistP256, Sha256>),
-    EcdhNistP384Kex(ecdh_nistp::EcdhNistPKex<NistP384, Sha384>),
-    EcdhNistP521Kex(ecdh_nistp::EcdhNistPKex<NistP521, Sha512>),
+    #[cfg(feature = "kex-ecdh")]
+    EcdhNistP256Kex(ecdh_nistp::EcdhNistPKex<NistP256, sha2::Sha256>),
+    #[cfg(feature = "kex-ecdh")]
+    EcdhNistP384Kex(ecdh_nistp::EcdhNistPKex<NistP384, sha2::Sha384>),
+    #[cfg(feature = "kex-ecdh")]
+    EcdhNistP521Kex(ecdh_nistp::EcdhNistPKex<NistP521, sha2::Sha512>),
+    #[cfg(feature = "kex-mlkem")]
     MlKem768X25519Kex(hybrid_mlkem::MlKem768X25519Kex),
-    #[cfg(feature = "sntrup")]
+    #[cfg(feature = "kex-sntrup")]
     Sntrup761X25519Kex(hybrid_sntrup::Sntrup761X25519Kex),
-    MlKem768NistP256Kex(hybrid_mlkem_nistp::MlKemNistPKex<ml_kem::MlKem768, NistP256, Sha256>),
-    MlKem1024NistP384Kex(hybrid_mlkem_nistp::MlKemNistPKex<ml_kem::MlKem1024, NistP384, Sha384>),
+    #[cfg(feature = "kex-mlkem-nistp")]
+    MlKem768NistP256Kex(
+        hybrid_mlkem_nistp::MlKemNistPKex<ml_kem::MlKem768, p256::NistP256, sha2::Sha256>,
+    ),
+    #[cfg(feature = "kex-mlkem-nistp")]
+    MlKem1024NistP384Kex(
+        hybrid_mlkem_nistp::MlKemNistPKex<ml_kem::MlKem1024, p384::NistP384, sha2::Sha384>,
+    ),
     None(none::NoneKexAlgorithm),
 }
 
@@ -256,40 +278,55 @@ pub const CURVE25519: Name = Name("curve25519-sha256");
 /// `curve25519-sha256@libssh.org`
 pub const CURVE25519_PRE_RFC_8731: Name = Name("curve25519-sha256@libssh.org");
 /// `mlkem768x25519-sha256`
+#[cfg(feature = "kex-mlkem")]
 pub const MLKEM768X25519_SHA256: Name = Name("mlkem768x25519-sha256");
-#[cfg(feature = "sntrup")]
+#[cfg(feature = "kex-sntrup")]
 /// `sntrup761x25519-sha512`.
 pub const SNTRUP761X25519_SHA512: Name = Name("sntrup761x25519-sha512");
-#[cfg(feature = "sntrup")]
+#[cfg(feature = "kex-sntrup")]
 /// `sntrup761x25519-sha512@openssh.com`.
 pub const SNTRUP761X25519_SHA512_OPENSSH: Name = Name("sntrup761x25519-sha512@openssh.com");
+#[cfg(feature = "kex-mlkem-nistp")]
 /// `mlkem768nistp256-sha256` (RFC 10042)
 pub const MLKEM768NISTP256_SHA256: Name = Name("mlkem768nistp256-sha256");
+#[cfg(feature = "kex-mlkem-nistp")]
 /// `mlkem1024nistp384-sha384` (RFC 10042)
 pub const MLKEM1024NISTP384_SHA384: Name = Name("mlkem1024nistp384-sha384");
 /// `diffie-hellman-group-exchange-sha1`.
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 pub const DH_GEX_SHA1: Name = Name("diffie-hellman-group-exchange-sha1");
 /// `diffie-hellman-group-exchange-sha256`.
+#[cfg(feature = "kex-dh")]
 pub const DH_GEX_SHA256: Name = Name("diffie-hellman-group-exchange-sha256");
 /// `diffie-hellman-group1-sha1`
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 pub const DH_G1_SHA1: Name = Name("diffie-hellman-group1-sha1");
 /// `diffie-hellman-group14-sha1`
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 pub const DH_G14_SHA1: Name = Name("diffie-hellman-group14-sha1");
 /// `diffie-hellman-group14-sha256`
+#[cfg(feature = "kex-dh")]
 pub const DH_G14_SHA256: Name = Name("diffie-hellman-group14-sha256");
 /// `diffie-hellman-group15-sha512`
+#[cfg(feature = "kex-dh")]
 pub const DH_G15_SHA512: Name = Name("diffie-hellman-group15-sha512");
 /// `diffie-hellman-group16-sha512`
+#[cfg(feature = "kex-dh")]
 pub const DH_G16_SHA512: Name = Name("diffie-hellman-group16-sha512");
 /// `diffie-hellman-group17-sha512`
+#[cfg(feature = "kex-dh")]
 pub const DH_G17_SHA512: Name = Name("diffie-hellman-group17-sha512");
 /// `diffie-hellman-group18-sha512`
+#[cfg(feature = "kex-dh")]
 pub const DH_G18_SHA512: Name = Name("diffie-hellman-group18-sha512");
 /// `ecdh-sha2-nistp256`
+#[cfg(feature = "kex-ecdh")]
 pub const ECDH_SHA2_NISTP256: Name = Name("ecdh-sha2-nistp256");
 /// `ecdh-sha2-nistp384`
+#[cfg(feature = "kex-ecdh")]
 pub const ECDH_SHA2_NISTP384: Name = Name("ecdh-sha2-nistp384");
 /// `ecdh-sha2-nistp521`
+#[cfg(feature = "kex-ecdh")]
 pub const ECDH_SHA2_NISTP521: Name = Name("ecdh-sha2-nistp521");
 /// `none`
 pub const NONE: Name = Name("none");
@@ -303,46 +340,76 @@ pub const EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT: Name = Name("kex-strict-c-v00@
 pub const EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER: Name = Name("kex-strict-s-v00@openssh.com");
 
 const _CURVE25519: Curve25519KexType = Curve25519KexType {};
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 const _DH_GEX_SHA1: DhGexSha1KexType = DhGexSha1KexType {};
+#[cfg(feature = "kex-dh")]
 const _DH_GEX_SHA256: DhGexSha256KexType = DhGexSha256KexType {};
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 const _DH_G1_SHA1: DhGroup1Sha1KexType = DhGroup1Sha1KexType {};
+#[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
 const _DH_G14_SHA1: DhGroup14Sha1KexType = DhGroup14Sha1KexType {};
+#[cfg(feature = "kex-dh")]
 const _DH_G14_SHA256: DhGroup14Sha256KexType = DhGroup14Sha256KexType {};
+#[cfg(feature = "kex-dh")]
 const _DH_G15_SHA512: DhGroup15Sha512KexType = DhGroup15Sha512KexType {};
+#[cfg(feature = "kex-dh")]
 const _DH_G16_SHA512: DhGroup16Sha512KexType = DhGroup16Sha512KexType {};
+#[cfg(feature = "kex-dh")]
 const _DH_G17_SHA512: DhGroup17Sha512KexType = DhGroup17Sha512KexType {};
+#[cfg(feature = "kex-dh")]
 const _DH_G18_SHA512: DhGroup18Sha512KexType = DhGroup18Sha512KexType {};
+#[cfg(feature = "kex-ecdh")]
 const _ECDH_SHA2_NISTP256: EcdhNistP256KexType = EcdhNistP256KexType {};
+#[cfg(feature = "kex-ecdh")]
 const _ECDH_SHA2_NISTP384: EcdhNistP384KexType = EcdhNistP384KexType {};
+#[cfg(feature = "kex-ecdh")]
 const _ECDH_SHA2_NISTP521: EcdhNistP521KexType = EcdhNistP521KexType {};
+#[cfg(feature = "kex-mlkem")]
 const _MLKEM768X25519_SHA256: MlKem768X25519KexType = MlKem768X25519KexType {};
-#[cfg(feature = "sntrup")]
+#[cfg(feature = "kex-sntrup")]
 const _SNTRUP761X25519_SHA512: Sntrup761X25519KexType = Sntrup761X25519KexType {};
+#[cfg(feature = "kex-mlkem-nistp")]
 const _MLKEM768NISTP256_SHA256: MlKem768NistP256KexType = MlKem768NistP256KexType {};
+#[cfg(feature = "kex-mlkem-nistp")]
 const _MLKEM1024NISTP384_SHA384: MlKem1024NistP384KexType = MlKem1024NistP384KexType {};
 const _NONE: none::NoneKexType = none::NoneKexType {};
 
 pub const ALL_KEX_ALGORITHMS: &[&Name] = &[
+    #[cfg(feature = "kex-mlkem")]
     &MLKEM768X25519_SHA256,
-    #[cfg(feature = "sntrup")]
+    #[cfg(feature = "kex-sntrup")]
     &SNTRUP761X25519_SHA512,
-    #[cfg(feature = "sntrup")]
+    #[cfg(feature = "kex-sntrup")]
     &SNTRUP761X25519_SHA512_OPENSSH,
+    #[cfg(feature = "kex-mlkem-nistp")]
     &MLKEM768NISTP256_SHA256,
+    #[cfg(feature = "kex-mlkem-nistp")]
     &MLKEM1024NISTP384_SHA384,
     &CURVE25519,
     &CURVE25519_PRE_RFC_8731,
+    #[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
     &DH_GEX_SHA1,
+    #[cfg(feature = "kex-dh")]
     &DH_GEX_SHA256,
+    #[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
     &DH_G1_SHA1,
+    #[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
     &DH_G14_SHA1,
+    #[cfg(feature = "kex-dh")]
     &DH_G14_SHA256,
+    #[cfg(feature = "kex-dh")]
     &DH_G15_SHA512,
+    #[cfg(feature = "kex-dh")]
     &DH_G16_SHA512,
+    #[cfg(feature = "kex-dh")]
     &DH_G17_SHA512,
+    #[cfg(feature = "kex-dh")]
     &DH_G18_SHA512,
+    #[cfg(feature = "kex-ecdh")]
     &ECDH_SHA2_NISTP256,
+    #[cfg(feature = "kex-ecdh")]
     &ECDH_SHA2_NISTP384,
+    #[cfg(feature = "kex-ecdh")]
     &ECDH_SHA2_NISTP521,
     &NONE,
 ];
@@ -350,26 +417,41 @@ pub const ALL_KEX_ALGORITHMS: &[&Name] = &[
 pub(crate) static KEXES: LazyLock<HashMap<&'static Name, &(dyn KexType + Send + Sync)>> =
     LazyLock::new(|| {
         let mut h: HashMap<&'static Name, &(dyn KexType + Send + Sync)> = HashMap::new();
+        #[cfg(feature = "kex-mlkem")]
         h.insert(&MLKEM768X25519_SHA256, &_MLKEM768X25519_SHA256);
-        #[cfg(feature = "sntrup")]
+        #[cfg(feature = "kex-sntrup")]
         h.insert(&SNTRUP761X25519_SHA512, &_SNTRUP761X25519_SHA512);
-        #[cfg(feature = "sntrup")]
+        #[cfg(feature = "kex-sntrup")]
         h.insert(&SNTRUP761X25519_SHA512_OPENSSH, &_SNTRUP761X25519_SHA512);
+        #[cfg(feature = "kex-mlkem-nistp")]
         h.insert(&MLKEM768NISTP256_SHA256, &_MLKEM768NISTP256_SHA256);
+        #[cfg(feature = "kex-mlkem-nistp")]
         h.insert(&MLKEM1024NISTP384_SHA384, &_MLKEM1024NISTP384_SHA384);
         h.insert(&CURVE25519, &_CURVE25519);
         h.insert(&CURVE25519_PRE_RFC_8731, &_CURVE25519);
+        #[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
         h.insert(&DH_GEX_SHA1, &_DH_GEX_SHA1);
+        #[cfg(feature = "kex-dh")]
         h.insert(&DH_GEX_SHA256, &_DH_GEX_SHA256);
+        #[cfg(feature = "kex-dh")]
         h.insert(&DH_G18_SHA512, &_DH_G18_SHA512);
+        #[cfg(feature = "kex-dh")]
         h.insert(&DH_G17_SHA512, &_DH_G17_SHA512);
+        #[cfg(feature = "kex-dh")]
         h.insert(&DH_G16_SHA512, &_DH_G16_SHA512);
+        #[cfg(feature = "kex-dh")]
         h.insert(&DH_G15_SHA512, &_DH_G15_SHA512);
+        #[cfg(feature = "kex-dh")]
         h.insert(&DH_G14_SHA256, &_DH_G14_SHA256);
+        #[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
         h.insert(&DH_G14_SHA1, &_DH_G14_SHA1);
+        #[cfg(all(feature = "kex-dh", feature = "hash-sha1"))]
         h.insert(&DH_G1_SHA1, &_DH_G1_SHA1);
+        #[cfg(feature = "kex-ecdh")]
         h.insert(&ECDH_SHA2_NISTP256, &_ECDH_SHA2_NISTP256);
+        #[cfg(feature = "kex-ecdh")]
         h.insert(&ECDH_SHA2_NISTP384, &_ECDH_SHA2_NISTP384);
+        #[cfg(feature = "kex-ecdh")]
         h.insert(&ECDH_SHA2_NISTP521, &_ECDH_SHA2_NISTP521);
         h.insert(&NONE, &_NONE);
         assert_eq!(ALL_KEX_ALGORITHMS.len(), h.len());
@@ -385,6 +467,7 @@ thread_local! {
 
 pub(crate) enum SharedSecret {
     Mpint(CryptoVec),
+    #[cfg(any(feature = "kex-mlkem", feature = "kex-mlkem-nistp", feature = "kex-sntrup"))]
     String(CryptoVec),
 }
 
@@ -395,6 +478,7 @@ impl SharedSecret {
         Ok(SharedSecret::Mpint(encoded))
     }
 
+    #[cfg(any(feature = "kex-mlkem", feature = "kex-mlkem-nistp", feature = "kex-sntrup"))]
     pub fn from_string(bytes: &[u8]) -> Result<Self, Error> {
         let mut encoded = CryptoVec::new();
         bytes.encode(&mut encoded)?;
@@ -403,7 +487,9 @@ impl SharedSecret {
 
     pub fn as_bytes(&self) -> &[u8] {
         match self {
-            SharedSecret::Mpint(v) | SharedSecret::String(v) => v.as_ref(),
+            SharedSecret::Mpint(v) => v.as_ref(),
+            #[cfg(any(feature = "kex-mlkem", feature = "kex-mlkem-nistp", feature = "kex-sntrup"))]
+            SharedSecret::String(v) => v.as_ref(),
         }
     }
 }

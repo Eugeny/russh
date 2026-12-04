@@ -485,7 +485,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[tokio::test]
     async fn signature_algorithm_must_match_requested_algorithm() {
         #[derive(Default)]
@@ -540,7 +540,7 @@ mod tests {
         assert!(handler.authenticated);
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[tokio::test]
     async fn publickey_algorithm_is_passed_to_handler() {
         use ssh_key::{Algorithm, HashAlg};
@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(handler.calls, vec![("offered", rsa_sha2_256)]);
     }
 
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[tokio::test]
     async fn handler_can_refuse_ssh_rsa_and_accept_rsa_sha2() {
         use ssh_key::{Algorithm, HashAlg};

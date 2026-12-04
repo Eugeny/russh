@@ -39,9 +39,13 @@ Russh requires exactly one crypto backend. Enable the `aws-lc-rs` or `ring` crat
 # aws-lc-rs (default in most setups)
 russh = { version = "0.63", features = ["aws-lc-rs"] }
 
-# or ring (keep `flate2` and `rsa` when disabling default features)
-russh = { version = "0.63", default-features = false, features = ["ring", "flate2", "rsa"] }
+# or ring (minimal Ed25519 + Curve25519 + ChaCha20-Poly1305 profile)
+russh = { version = "0.63", default-features = false, features = ["ring"] }
 ```
+
+### Feature flags
+
+Each algorithm below is tagged with the crate feature that enables it; untagged ones are always available. All are on by default except those marked "off by default", so `default-features = false` plus a backend and only the features you need shrinks the dependency graph and binary size. Other default features: `key-encryption` (passphrase-protected keys and PuTTY PPK) and `flate2` (compression).
 
 ## Supported algorithms
 
@@ -51,13 +55,13 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 
 **Recommended**
 
-- `mlkem768x25519-sha256` (post-quantum hybrid)
-- `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384` (post-quantum hybrid, RFC 10042, opt in)
-- `sntrup761x25519-sha512`, `sntrup761x25519-sha512@openssh.com` (post-quantum hybrid, requires the `sntrup` feature)
+- `mlkem768x25519-sha256` (post-quantum hybrid) - `kex-mlkem`
+- `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384` (post-quantum hybrid, RFC 10042, opt in) - `kex-mlkem-nistp`
+- `sntrup761x25519-sha512`, `sntrup761x25519-sha512@openssh.com` (post-quantum hybrid) - `kex-sntrup`, off by default
 - `curve25519-sha256`, `curve25519-sha256@libssh.org`
-- `diffie-hellman-group-exchange-sha256` (GEX)
-- `diffie-hellman-group18-sha512`, `diffie-hellman-group17-sha512`, `diffie-hellman-group16-sha512`, `diffie-hellman-group15-sha512`
-- `diffie-hellman-group14-sha256`
+- `diffie-hellman-group-exchange-sha256` (GEX) - `kex-dh`
+- `diffie-hellman-group18-sha512`, `diffie-hellman-group17-sha512`, `diffie-hellman-group16-sha512`, `diffie-hellman-group15-sha512` - `kex-dh`
+- `diffie-hellman-group14-sha256` - `kex-dh`
 - OpenSSH strict key exchange (Terrapin mitigation)
 - Extension negotiation (`ext-info-c`, `ext-info-s`, RFC 8308)
 - Programmatic group choice support for DH-GEX
@@ -66,25 +70,27 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 
 **Legacy**
 
-- `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521`
-- `diffie-hellman-group14-sha1`
-- `diffie-hellman-group1-sha1`
-- `diffie-hellman-group-exchange-sha1` (GEX)
+- `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521` - `kex-ecdh`
+- `diffie-hellman-group14-sha1` - `kex-dh` + `hash-sha1`
+- `diffie-hellman-group1-sha1` - `kex-dh` + `hash-sha1`
+- `diffie-hellman-group-exchange-sha1` (GEX) - `kex-dh` + `hash-sha1`
 
 ### Ciphers
 
 **Recommended**
 
 - `chacha20-poly1305@openssh.com`
-- `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`
-- `aes256-ctr`, `aes192-ctr`, `aes128-ctr`
+- `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com` - `cipher-aes-gcm`
+- `aes256-ctr`, `aes192-ctr`, `aes128-ctr` - `cipher-aes-ctr`
 
 **Legacy**
 
-- `aes256-cbc`, `aes192-cbc`, `aes128-cbc`
-- `3des-cbc` (requires the `des` crate feature)
+- `aes256-cbc`, `aes192-cbc`, `aes128-cbc` - `cipher-aes-cbc`
+- `3des-cbc` - `cipher-3des` (also enables `cipher-aes-cbc`), off by default
 
 ### MACs
+
+Only compiled with `cipher-aes-ctr` or `cipher-aes-cbc`: the other ciphers are AEAD and need no MAC.
 
 **Recommended**
 
@@ -93,24 +99,28 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 
 **Legacy**
 
-- `hmac-sha1-etm@openssh.com`
-- `hmac-sha1`
+- `hmac-sha1-etm@openssh.com` - `hash-sha1`
+- `hmac-sha1` - `hash-sha1`
 
 ### Compression
 
 - `none`
-- `zlib`, `zlib@openssh.com` (requires the `flate2` crate feature, on by default)
+- `zlib`, `zlib@openssh.com` - `flate2`
 
 ### Host keys & public-key authentication
 
 **Recommended**
 
-- `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384` (post-quantum hybrid)
+- `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384` (post-quantum hybrid) - `key-mldsa`
 - `ssh-ed25519`
-- `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`
-- `rsa-sha2-256`, `rsa-sha2-512`
-- `ssh-rsa` (SHA-1)
+- `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` - `key-ecdsa`
+- `rsa-sha2-256`, `rsa-sha2-512` - `key-rsa`
+- `ssh-rsa` (SHA-1) - `key-rsa`
 - OpenSSH certificates
+
+**Legacy**
+
+- `ssh-dss` - `key-dsa`, off by default
 
 ### Authentication methods
 
@@ -130,7 +140,9 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 - OpenSSH agent forwarding channels
 - OpenSSH keepalive request handling
 - OpenSSH `server-sig-algs` extension
-- PuTTY PPK key format
+- Passphrase-protected OpenSSH and PKCS#8 keys (`key-encryption`)
+- PuTTY PPK key format (`key-encryption`)
+- Hashed `known_hosts` entries (`hash-sha1`)
 - Pageant support (Windows)
 
 ## Safety

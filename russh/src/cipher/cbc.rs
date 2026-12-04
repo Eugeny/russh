@@ -84,7 +84,7 @@ impl<C: BlockCipherEncrypt + BlockCipherDecrypt + Clone> InnerIvInit for CbcWrap
 mod tests {
     use aes::Aes128;
     use cbc::cipher::KeyIvInit;
-    #[cfg(feature = "des")]
+    #[cfg(feature = "cipher-3des")]
     use des::TdesEde3;
 
     use super::{BlockStreamCipher, CbcWrapper, PacketLengthProbe};
@@ -110,7 +110,7 @@ mod tests {
         assert_eq!(decrypted, plaintext);
     }
 
-    #[cfg(feature = "des")]
+    #[cfg(feature = "cipher-3des")]
     #[test]
     fn packet_length_probe_respects_3des_block_size() {
         let plaintext = *b"0123456789ABCDEF";

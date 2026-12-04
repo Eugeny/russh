@@ -1,3 +1,4 @@
+#![cfg(feature = "kex-mlkem-nistp")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Integration tests for ML-KEM hybrid key exchange on the NIST curves (RFC 10042).

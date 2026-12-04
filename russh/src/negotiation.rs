@@ -18,7 +18,9 @@ use bytes::Bytes;
 use log::debug;
 use rand_core::Rng;
 use ssh_encoding::{Decode, Decoder, Encode};
-use ssh_key::{Algorithm, Certificate, EcdsaCurve, HashAlg, PrivateKey};
+#[cfg(feature = "key-ecdsa")]
+use ssh_key::EcdsaCurve;
+use ssh_key::{Algorithm, Certificate, PrivateKey};
 
 use crate::cipher::CIPHERS;
 use crate::helpers::{AlgorithmExt, NameList};
@@ -164,18 +166,25 @@ impl Preferred {
 }
 
 const SAFE_KEX_ORDER: &[kex::Name] = &[
+    #[cfg(feature = "kex-mlkem")]
     kex::MLKEM768X25519_SHA256,
-    #[cfg(feature = "sntrup")]
+    #[cfg(feature = "kex-sntrup")]
     kex::SNTRUP761X25519_SHA512,
-    #[cfg(feature = "sntrup")]
+    #[cfg(feature = "kex-sntrup")]
     kex::SNTRUP761X25519_SHA512_OPENSSH,
     kex::CURVE25519,
     kex::CURVE25519_PRE_RFC_8731,
+    #[cfg(feature = "kex-dh")]
     kex::DH_GEX_SHA256,
+    #[cfg(feature = "kex-dh")]
     kex::DH_G18_SHA512,
+    #[cfg(feature = "kex-dh")]
     kex::DH_G17_SHA512,
+    #[cfg(feature = "kex-dh")]
     kex::DH_G16_SHA512,
+    #[cfg(feature = "kex-dh")]
     kex::DH_G15_SHA512,
+    #[cfg(feature = "kex-dh")]
     kex::DH_G14_SHA256,
     kex::EXTENSION_SUPPORT_AS_CLIENT,
     kex::EXTENSION_SUPPORT_AS_SERVER,
@@ -184,12 +193,15 @@ const SAFE_KEX_ORDER: &[kex::Name] = &[
 ];
 
 const POST_QUANTUM_KEX_ORDER: &[kex::Name] = &[
+    #[cfg(feature = "kex-mlkem")]
     kex::MLKEM768X25519_SHA256,
-    #[cfg(feature = "sntrup")]
+    #[cfg(feature = "kex-sntrup")]
     kex::SNTRUP761X25519_SHA512,
-    #[cfg(feature = "sntrup")]
+    #[cfg(feature = "kex-sntrup")]
     kex::SNTRUP761X25519_SHA512_OPENSSH,
+    #[cfg(feature = "kex-mlkem-nistp")]
     kex::MLKEM768NISTP256_SHA256,
+    #[cfg(feature = "kex-mlkem-nistp")]
     kex::MLKEM1024NISTP384_SHA384,
     kex::EXTENSION_SUPPORT_AS_CLIENT,
     kex::EXTENSION_SUPPORT_AS_SERVER,
@@ -206,9 +218,13 @@ const KEX_EXTENSION_NAMES: &[kex::Name] = &[
 
 const CIPHER_ORDER: &[cipher::Name] = &[
     cipher::CHACHA20_POLY1305,
+    #[cfg(feature = "cipher-aes-gcm")]
     cipher::AES_256_GCM,
+    #[cfg(feature = "cipher-aes-ctr")]
     cipher::AES_256_CTR,
+    #[cfg(feature = "cipher-aes-ctr")]
     cipher::AES_192_CTR,
+    #[cfg(feature = "cipher-aes-ctr")]
     cipher::AES_128_CTR,
 ];
 
@@ -234,23 +250,31 @@ impl Preferred {
         host_key_certificates: Cow::Borrowed(&[]),
         key: Cow::Borrowed(&[
             Algorithm::Ed25519,
+            #[cfg(feature = "key-ecdsa")]
             Algorithm::Ecdsa {
                 curve: EcdsaCurve::NistP256,
             },
+            #[cfg(feature = "key-ecdsa")]
             Algorithm::Ecdsa {
                 curve: EcdsaCurve::NistP384,
             },
+            #[cfg(feature = "key-ecdsa")]
             Algorithm::Ecdsa {
                 curve: EcdsaCurve::NistP521,
             },
+            #[cfg(feature = "key-rsa")]
             Algorithm::Rsa {
-                hash: Some(HashAlg::Sha512),
+                hash: Some(ssh_key::HashAlg::Sha512),
             },
+            #[cfg(feature = "key-rsa")]
             Algorithm::Rsa {
-                hash: Some(HashAlg::Sha256),
+                hash: Some(ssh_key::HashAlg::Sha256),
             },
+            #[cfg(feature = "key-rsa")]
             Algorithm::Rsa { hash: None },
+            #[cfg(feature = "key-mldsa")]
             Algorithm::MlDsa44Ed25519,
+            #[cfg(feature = "key-mldsa")]
             Algorithm::MlDsa87P384,
         ]),
         cipher: Cow::Borrowed(CIPHER_ORDER),
@@ -669,6 +693,7 @@ pub(crate) fn write_kex(
 #[cfg(test)]
 mod tests {
     use ssh_encoding::Encode;
+    use ssh_key::HashAlg;
 
     use super::*;
     use crate::helpers::NameList;
@@ -740,30 +765,32 @@ mod tests {
     }
 
     /// A client that optimistically guesses an unknown KEX while listing
-    /// russh's own first choice (`mlkem768x25519-sha256`) second must have its
+    /// russh's own first choice second must have its
     /// guessed packet ignored, not consumed as the negotiated key.
     #[test]
     fn wrong_guess_for_unknown_kex_is_ignored() {
+        let first = Preferred::DEFAULT.kex[0];
         let buf = build_kexinit(
-            &["unknown-kex", "mlkem768x25519-sha256", "curve25519-sha256"],
+            &["unknown-kex", first.as_ref(), "curve25519-sha256"],
             true,
         );
         let names =
             Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
-        assert_eq!(names.kex, kex::MLKEM768X25519_SHA256);
+        assert_eq!(names.kex, first);
         assert!(names.ignore_guessed, "wrong guess must be ignored");
     }
 
     /// A correct guess (client's first == server's first) must NOT be ignored.
     #[test]
     fn correct_guess_is_not_ignored() {
-        let buf = build_kexinit(&["mlkem768x25519-sha256", "curve25519-sha256"], true);
+        let first = Preferred::DEFAULT.kex[0];
+        let buf = build_kexinit(&[first.as_ref(), "curve25519-sha256"], true);
         let names =
             Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial).unwrap();
         assert!(!names.ignore_guessed, "correct guess must be honored");
     }
 
-    #[cfg(feature = "sntrup")]
+    #[cfg(feature = "kex-sntrup")]
     #[test]
     fn sntrup_openssh_alias_is_supported() {
         let buf = build_kexinit(&["sntrup761x25519-sha512@openssh.com"], false);
@@ -772,6 +799,7 @@ mod tests {
         assert_eq!(names.kex, kex::SNTRUP761X25519_SHA512_OPENSSH);
     }
 
+    #[cfg(feature = "kex-mlkem-nistp")]
     /// `POST_QUANTUM` takes a hybrid even when the peer lists it last, and refuses a peer without one.
     #[test]
     fn post_quantum_refuses_classical_kex() {
@@ -792,7 +820,13 @@ mod tests {
         assert!(read(&["curve25519-sha256", "ecdh-sha2-nistp384"]).is_err());
     }
 
+    // First entry of `SAFE_KEX_ORDER`.
+    #[cfg(feature = "kex-mlkem")]
     const KEX_FIRST: &[&str] = &["mlkem768x25519-sha256"];
+    #[cfg(all(not(feature = "kex-mlkem"), feature = "kex-sntrup"))]
+    const KEX_FIRST: &[&str] = &["sntrup761x25519-sha512"];
+    #[cfg(not(any(feature = "kex-mlkem", feature = "kex-sntrup")))]
+    const KEX_FIRST: &[&str] = &["curve25519-sha256"];
     const ED25519_CERT: &str = "ssh-ed25519-cert-v01@openssh.com";
 
     fn cert_prefs(certs: &'static [Algorithm]) -> Preferred {
@@ -923,6 +957,7 @@ mod tests {
     /// A cipher that requires a separate integrity MAC (aes*-ctr/cbc, 3des)
     /// must never negotiate `mac=none`, even when both peers list `none` as a
     /// common choice: the resulting tag_len()==0 pairing panics the read path.
+    #[cfg(feature = "cipher-aes-ctr")]
     #[test]
     fn needs_mac_cipher_rejects_negotiated_none_mac() {
         let pref = Preferred::DEFAULT;
@@ -973,6 +1008,7 @@ mod tests {
     }
 
     /// RFC 4253 §7.1: the cipher is chosen independently for each direction.
+    #[cfg(feature = "cipher-aes-gcm")]
     #[test]
     fn cipher_is_negotiated_per_direction() {
         let buf = build_kexinit_ciphers(
@@ -1058,7 +1094,7 @@ mod tests {
 
     /// The RSA cert variants a server advertises follow `pref.key`, so the
     /// preference list stays the policy knob for e.g. banning SHA-1.
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     #[test]
     fn rsa_certificate_variants_follow_preferences() {
         let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
