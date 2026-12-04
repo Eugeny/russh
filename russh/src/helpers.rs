@@ -7,12 +7,28 @@ pub trait EncodedExt {
     fn encoded(&self) -> ssh_key::Result<Vec<u8>>;
 }
 
-impl<E: Encode> EncodedExt for E {
+impl<E: ssh_key::encoding::Encode> EncodedExt for E {
     fn encoded(&self) -> ssh_key::Result<Vec<u8>> {
         let mut buf = Vec::new();
         self.encode(&mut buf)?;
         Ok(buf)
     }
+}
+
+// ssh-key uses a newer ssh-encoding than the transport. Decode key types
+// with its decoder and leave the unconsumed bytes to the transport parser.
+// TODO: Migrate the transport to the new ssh-encoding decoder and remove this adapter.
+pub(crate) fn decode_key<T>(input: &mut &[u8]) -> ssh_key::Result<T>
+where
+    T: ssh_key::encoding::Decode,
+    ssh_key::Error: From<T::Error>,
+{
+    let mut decoder = ssh_key::encoding::Decoder::new(*input)?;
+    let value = T::decode(&mut decoder)?;
+    *input = input
+        .get(input.len() - decoder.remaining_len()..)
+        .ok_or(ssh_key::encoding::Error::Length)?;
+    Ok(value)
 }
 
 mod limited_string {

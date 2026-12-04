@@ -2167,6 +2167,134 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    mod composite_key_tests {
+        use super::*;
+        use crate::server;
+
+        struct PinnedHostKey(ssh_key::PublicKey);
+        impl Handler for PinnedHostKey {
+            type Error = crate::Error;
+
+            async fn check_server_key(
+                &mut self,
+                key: &PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(matches!(key, PublicKeyOrCertificate::PublicKey { key, .. }
+                    if key.key_data() == self.0.key_data()))
+            }
+        }
+
+        async fn connect_to_host(
+            algorithm: Algorithm,
+            handler: impl server::Handler<Error = crate::Error> + Send + 'static,
+        ) -> Handle<PinnedHostKey> {
+            let host_key = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+            let trusted_key = PinnedHostKey(host_key.public_key().clone());
+            let server_config = Arc::new(server::Config {
+                keys: vec![host_key],
+                auth_rejection_time: Duration::ZERO,
+                ..Default::default()
+            });
+            let (client, server) = tokio::io::duplex(16 * 1024);
+            let (server, client) = tokio::join!(
+                server::run_stream(server_config, server, handler),
+                connect_stream(Arc::new(Config::default()), client, trusted_key),
+            );
+            let _server = server.unwrap();
+            client.unwrap()
+        }
+
+        #[tokio::test]
+        async fn verifies_composite_only_host_key() {
+            struct HostServer;
+            impl server::Handler for HostServer {
+                type Error = crate::Error;
+            }
+
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                connect_to_host(Algorithm::MlDsa44Ed25519, HostServer),
+            )
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn ed25519_only_host_advertises_composite_userauth_and_enforces_authorization() {
+            struct AuthorizedUserKey(ssh_key::PublicKey);
+            impl server::Handler for AuthorizedUserKey {
+                type Error = crate::Error;
+
+                async fn auth_publickey(
+                    &mut self,
+                    user: &str,
+                    key: server::VerifiedPublicKey<'_>,
+                ) -> Result<server::Auth, Self::Error> {
+                    assert_eq!(key.algorithm, &Algorithm::MlDsa44Ed25519);
+                    Ok(if user == "test" && key.public_key.key_data() == self.0.key_data() {
+                        server::Auth::Accept
+                    } else {
+                        server::Auth::reject()
+                    })
+                }
+            }
+
+            let allowed = Arc::new(
+                PrivateKey::random(&mut rand::rng(), Algorithm::MlDsa44Ed25519).unwrap(),
+            );
+            let denied = Arc::new(
+                PrivateKey::random(&mut rand::rng(), Algorithm::MlDsa44Ed25519).unwrap(),
+            );
+            for direct in [false, true] {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut client = connect_to_host(
+                        Algorithm::Ed25519,
+                        AuthorizedUserKey(allowed.public_key().clone()),
+                    )
+                    .await;
+                    client
+                        .await_extension_info("server-sig-algs".into())
+                        .await
+                        .unwrap();
+                    let (reply_channel, reply) = oneshot::channel();
+                    client
+                        .sender
+                        .send(Msg::GetServerSigAlgs { reply_channel })
+                        .await
+                        .unwrap();
+                    let sig_algs = reply.await.unwrap().unwrap();
+                    assert_eq!(
+                        sig_algs.iter().map(Algorithm::as_str).collect::<Vec<_>>(),
+                        [
+                            "ssh-ed25519",
+                            "ecdsa-sha2-nistp256",
+                            "ecdsa-sha2-nistp384",
+                            "ecdsa-sha2-nistp521",
+                            "rsa-sha2-512",
+                            "rsa-sha2-256",
+                            "ssh-rsa",
+                            "ssh-mldsa44-ed25519",
+                        ],
+                    );
+
+                    for (key, should_succeed) in [(&denied, false), (&allowed, true)] {
+                        let key = PrivateKeyWithHashAlg::new(key.clone(), None);
+                        let result = if direct {
+                            client.authenticate_publickey_direct("test", key).await
+                        } else {
+                            client.authenticate_publickey("test", key).await
+                        }
+                        .unwrap();
+                        assert_eq!(result.success(), should_succeed, "direct={direct}");
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        }
+    }
+
     fn keyboard_interactive_session() -> (
         Session,
         tokio::sync::mpsc::Sender<Msg>,

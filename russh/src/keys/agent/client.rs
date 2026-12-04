@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{AgentIdentity, AgentSessionBinding, Constraint, msg};
 use crate::CryptoVec;
-use crate::helpers::EncodedExt;
+use crate::helpers::{EncodedExt, decode_key};
 use crate::keys::{Error, key};
 
 pub trait AgentStream: AsyncRead + AsyncWrite {}
@@ -193,7 +193,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
             self.buf.push(msg::ADD_ID_CONSTRAINED)
         }
 
-        key.key_data().encode(&mut self.buf)?;
+        ssh_key::encoding::Encode::encode(key.key_data(), &mut self.buf)
+            .map_err(ssh_key::Error::from)?;
         "".encode(&mut self.buf)?; // comment field
 
         if !constraints.is_empty() {
@@ -310,7 +311,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
                 // This avoids parsing the blob twice for regular keys.
                 key::check_cert_nesting(&key_blob)?;
                 let identity = if Self::is_certificate_blob(&key_blob) {
-                    match Certificate::decode(&mut key_blob.as_ref()) {
+                    match decode_key::<Certificate>(&mut key_blob.as_ref()) {
                         Ok(cert) => AgentIdentity::Certificate {
                             certificate: cert,
                             comment,
@@ -539,7 +540,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         match self.buf.split_first() {
             Some((&msg::SIGN_RESPONSE, mut r)) => {
                 let mut resp = &Bytes::decode(&mut r)?[..];
-                let sig = Signature::decode(&mut resp)?;
+                let sig = decode_key::<Signature>(&mut resp)?;
                 Ok(sig)
             }
             _ => Err(Error::AgentProtocolError),

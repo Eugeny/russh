@@ -13,10 +13,10 @@ use rand::rng;
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-use ssh_encoding::Decode;
 use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, EcdsaCurve, PublicKey};
 
+use crate::helpers::decode_key;
 use crate::keys::Error;
 
 pub trait PublicKeyExt {
@@ -26,7 +26,7 @@ pub trait PublicKeyExt {
 impl PublicKeyExt for PublicKey {
     fn decode(mut bytes: &[u8]) -> Result<PublicKey, Error> {
         check_cert_nesting(bytes)?;
-        let key = KeyData::decode(&mut bytes)?;
+        let key = decode_key::<KeyData>(&mut bytes)?;
         Ok(PublicKey::new(key, ""))
     }
 }
@@ -62,7 +62,7 @@ pub(crate) fn check_cert_nesting(blob: &[u8]) -> Result<(), ssh_key::Error> {
 /// Parse a public key from a byte slice.
 pub fn parse_public_key(mut p: &[u8]) -> Result<PublicKey, Error> {
     check_cert_nesting(p)?;
-    Ok(ssh_key::public::KeyData::decode(&mut p)?.into())
+    Ok(decode_key::<KeyData>(&mut p)?.into())
 }
 
 /// Obtain a cryptographic-safe random number generator.
@@ -146,6 +146,7 @@ pub const ALL_KEY_TYPES: &[Algorithm] = &[
     },
     Algorithm::SkEcdsaSha2NistP256,
     Algorithm::SkEd25519,
+    Algorithm::MlDsa44Ed25519,
 ];
 
 #[cfg(test)]

@@ -319,12 +319,9 @@ impl ServerKex {
                 };
 
                 let certificate_blob = certificate
-                    .map(|cert| {
-                        let mut blob = Vec::new();
-                        cert.encode(&mut blob)?;
-                        Ok::<_, Error>(blob)
-                    })
-                    .transpose()?;
+                    .map(ssh_key::Certificate::to_bytes)
+                    .transpose()
+                    .map_err(Error::from)?;
 
                 // Look up the key we'll be using to sign the exchange hash
                 let signature_hash_alg = match &names.key {

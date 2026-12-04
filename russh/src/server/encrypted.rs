@@ -28,6 +28,7 @@ use ssh_key::{PublicKey, Signature};
 use tokio::time::Instant;
 
 use super::*;
+use crate::helpers::decode_key;
 use crate::helpers::{AlgorithmExt, NameList};
 use crate::map_err;
 use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
@@ -1251,7 +1252,7 @@ impl Encrypted {
                     let encoded_signature = map_err!(Vec::<u8>::decode(r))?;
 
                     let mut signature_reader = encoded_signature.as_slice();
-                    let sig = map_err!(Signature::decode(&mut signature_reader))?;
+                    let sig = map_err!(decode_key::<Signature>(&mut signature_reader))?;
                     map_err!(ensure_end(&signature_reader))?;
                     map_err!(ensure_end(r))?;
 

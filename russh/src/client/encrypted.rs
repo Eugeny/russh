@@ -24,7 +24,7 @@ use super::IncomingSshPacket;
 use crate::auth::AuthRequest;
 use crate::cert::PublicKeyOrCertificate;
 use crate::client::{ChannelOpenHandle, Handler, Msg, Prompt, Reply, Session};
-use crate::helpers::{AlgorithmExt, NameList, sign_with_hash_alg};
+use crate::helpers::{AlgorithmExt, NameList, decode_key, sign_with_hash_alg};
 use crate::keys::key::parse_public_key;
 use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
 use crate::session::{Encrypted, EncryptedState, GlobalRequestResponse};
@@ -44,7 +44,7 @@ fn verify_hostkeys_proof(
     for key in keys {
         let signature = Bytes::decode(&mut r)?;
         let mut signature_reader = &signature[..];
-        let signature = Signature::decode(&mut signature_reader)?;
+        let signature = decode_key::<Signature>(&mut signature_reader)?;
         ensure_end(&signature_reader)?;
 
         // An RSA signature chooses its hash, so ssh-rsa (SHA-1) would pass
@@ -1657,7 +1657,10 @@ impl Encrypted {
                 cert.to_bytes()?.encode(buffer)?;
             }
             PublicKeyOrCertificate::PublicKey { key, hash_alg } => {
-                key.algorithm().with_hash_alg(*hash_alg).encode(buffer)?;
+                key.algorithm()
+                    .with_hash_alg(*hash_alg)
+                    .as_str()
+                    .encode(buffer)?;
                 key.to_bytes()?.encode(buffer)?;
             }
         }

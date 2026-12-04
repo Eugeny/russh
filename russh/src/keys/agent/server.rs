@@ -15,7 +15,7 @@ use {std, tokio};
 
 use super::{Constraint, msg};
 use crate::CryptoVec;
-use crate::helpers::{EncodedExt, sign_with_hash_alg};
+use crate::helpers::{EncodedExt, decode_key, sign_with_hash_alg};
 use crate::keys::Error;
 use crate::keys::key::PrivateKeyWithHashAlg;
 
@@ -281,15 +281,14 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
         }
     }
 
-    async fn add_key<R: Reader>(
+    async fn add_key(
         &self,
-        r: &mut R,
+        r: &mut &[u8],
         constrained: bool,
         writebuf: &mut Vec<u8>,
     ) -> Result<bool, Error> {
         let (blob, key_pair) = {
-            let private_key =
-                ssh_key::private::PrivateKey::new(ssh_key::private::KeypairData::decode(r)?, "")?;
+            let private_key = ssh_key::private::PrivateKey::new(decode_key(r)?, "")?;
             let _comment = String::decode(r)?;
 
             (private_key.public_key().key_data().encoded()?, private_key)
@@ -452,7 +451,7 @@ mod tests {
             ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]),
         );
         let mut payload = Vec::new();
-        keypair.encode(&mut payload).unwrap();
+        ssh_key::encoding::Encode::encode(&keypair, &mut payload).unwrap();
         String::new().encode(&mut payload).unwrap();
         payload.resize(payload.len() + 10_000, super::msg::CONSTRAIN_CONFIRM);
 
@@ -484,10 +483,12 @@ mod tests {
 
         let add = |lifetime: u32| {
             let mut payload = Vec::new();
-            ssh_key::private::KeypairData::Ed25519(
-                ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]),
+            ssh_key::encoding::Encode::encode(
+                &ssh_key::private::KeypairData::Ed25519(
+                    ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]),
+                ),
+                &mut payload,
             )
-            .encode(&mut payload)
             .unwrap();
             String::new().encode(&mut payload).unwrap();
             payload.push(super::msg::CONSTRAIN_LIFETIME);

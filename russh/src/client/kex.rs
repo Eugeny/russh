@@ -10,6 +10,7 @@ use ssh_key::{Algorithm, Certificate, Mpint, PublicKey, Signature};
 
 use super::IncomingSshPacket;
 use crate::client::{Config, NewKeys};
+use crate::helpers::decode_key;
 use crate::kex::dh::groups::DhGroup;
 use crate::kex::{KEXES, KexAlgorithm, KexAlgorithmImplementor, KexCause, KexProgress};
 use crate::keys::agent::AgentSessionBinding;
@@ -41,8 +42,9 @@ fn matches_negotiated_host_key_algorithm(
 }
 
 // Some servers (Huawei VRP among them) pad ECDSA signature scalars with leading
-// zeros. ssh-key rejects that as a non-canonical mpint; OpenSSH accepts it.
-// Re-encodes r and s canonically so the strict decoder can take it from there.
+// zeros. OpenSSH and current ssh-key accept redundant zero padding, but ssh-key
+// still rejects a missing sign byte when the high bit is set. On that error,
+// re-encode r and s as canonical mpints using their unsigned magnitudes.
 fn canonicalize_ecdsa_signature(blob: &[u8]) -> Option<Vec<u8>> {
     let mut reader = blob;
     let algorithm = String::decode(&mut reader).ok()?;
@@ -54,9 +56,11 @@ fn canonicalize_ecdsa_signature(blob: &[u8]) -> Option<Vec<u8>> {
     let mut canonical_scalars = Vec::new();
     for _ in 0..2 {
         let scalar = Vec::<u8>::decode(&mut scalars).ok()?;
-        Mpint::from_positive_bytes(&scalar)
-            .encode(&mut canonical_scalars)
-            .ok()?;
+        ssh_key::encoding::Encode::encode(
+            &ssh_key::encoding::MpintRef::from_bytes(&scalar).ok()?,
+            &mut canonical_scalars,
+        )
+        .ok()?;
     }
     if !reader.is_empty() || !scalars.is_empty() {
         return None;
@@ -259,8 +263,8 @@ impl ClientKex {
                 #[allow(clippy::indexing_slicing)] // length checked
                 let mut r = &input.buffer[1..];
 
-                let prime = Mpint::decode(&mut r)?;
-                let generator = Mpint::decode(&mut r)?;
+                let prime = decode_key::<Mpint>(&mut r)?;
+                let generator = decode_key::<Mpint>(&mut r)?;
                 ensure_end(&r)?;
                 debug!("received gex group: prime={prime}, generator={generator}");
 
@@ -376,11 +380,12 @@ impl ClientKex {
 
                 let signature_blob = Bytes::decode(r)?;
                 let mut signature_reader = &signature_blob[..];
-                let signature = match Signature::decode(&mut signature_reader) {
-                    Err(err @ ssh_key::Error::Encoding(ssh_encoding::Error::MpintEncoding)) => {
-                        let canonical =
-                            canonicalize_ecdsa_signature(&signature_blob).ok_or(err)?;
-                        Signature::decode(&mut canonical.as_slice())?
+                let signature = match decode_key::<Signature>(&mut signature_reader) {
+                    Err(
+                        err @ ssh_key::Error::Encoding(ssh_key::encoding::Error::MpintEncoding),
+                    ) => {
+                        let canonical = canonicalize_ecdsa_signature(&signature_blob).ok_or(err)?;
+                        decode_key::<Signature>(&mut canonical.as_slice())?
                     }
                     result => {
                         let signature = result?;
@@ -522,10 +527,10 @@ fn compute_keys(
 
 #[cfg(test)]
 mod ecdsa_signature_canonicalization_tests {
-    use ssh_encoding::{Decode, Encode};
+    use ssh_encoding::Encode;
     use ssh_key::Signature;
 
-    use super::canonicalize_ecdsa_signature;
+    use super::{canonicalize_ecdsa_signature, decode_key};
 
     fn blob(algorithm: &str, r: &[u8], s: &[u8]) -> Vec<u8> {
         let mut scalars = Vec::new();
@@ -542,14 +547,11 @@ mod ecdsa_signature_canonicalization_tests {
         let r = [vec![0, 0, 0], vec![0x42; 65]].concat();
         let s = [vec![0, 0], vec![0x80; 66]].concat();
         let padded = blob("ecdsa-sha2-nistp521", &r, &s);
-        assert!(matches!(
-            Signature::decode(&mut padded.as_slice()),
-            Err(ssh_key::Error::Encoding(ssh_encoding::Error::MpintEncoding))
-        ));
+        assert!(decode_key::<Signature>(&mut padded.as_slice()).is_ok());
 
         let canonical = canonicalize_ecdsa_signature(&padded).unwrap();
         assert_eq!(canonical, blob("ecdsa-sha2-nistp521", &r[3..], &s[1..]));
-        assert!(Signature::decode(&mut canonical.as_slice()).is_ok());
+        assert!(decode_key::<Signature>(&mut canonical.as_slice()).is_ok());
 
         let p256 = blob("ecdsa-sha2-nistp256", &[0, 1], &[2]);
         assert_eq!(

@@ -236,6 +236,7 @@ impl Preferred {
                 hash: Some(HashAlg::Sha256),
             },
             Algorithm::Rsa { hash: None },
+            Algorithm::MlDsa44Ed25519,
         ]),
         cipher: Cow::Borrowed(CIPHER_ORDER),
         mac: Cow::Borrowed(SAFE_HMAC_ORDER),
@@ -953,6 +954,28 @@ mod tests {
             assert_eq!(names.client_cipher, cipher::CHACHA20_POLY1305);
             assert_eq!(names.server_cipher, cipher::AES_256_GCM);
         }
+    }
+
+    // Check the actual wire name-list, not just the preference list.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn composite_host_key_advertised_only_when_configured() {
+        let mut config = Config::default();
+        config
+            .keys
+            .push(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+        let advertised = |config: &Config| {
+            let mut writer = PacketWriter::clear();
+            let packet = write_kex(&config.preferred, &mut writer, Some(config)).unwrap();
+            let mut lists = packet.get(17..).unwrap();
+            NameList::decode(&mut lists).unwrap(); // kex algorithms
+            NameList::decode(&mut lists).unwrap().0
+        };
+        assert_eq!(advertised(&config), ["ssh-ed25519"]);
+        config
+            .keys
+            .push(PrivateKey::random(&mut rand::rng(), Algorithm::MlDsa44Ed25519).unwrap());
+        assert_eq!(advertised(&config), ["ssh-ed25519", "ssh-mldsa44-ed25519"]);
     }
 
     fn host_cert(subject: &PrivateKey, ca: &PrivateKey) -> Certificate {

@@ -77,9 +77,12 @@ async fn agent_session_bind_uses_the_verified_initial_kex_tuple() {
             assert!(frame.is_empty());
 
             assert_eq!(host_key_blob, expected_key.to_bytes().unwrap());
-            let mut signature_reader = signature_blob.as_slice();
-            let signature = ssh_key::Signature::decode(&mut signature_reader).unwrap();
-            assert!(signature_reader.is_empty());
+            let mut signature_reader =
+                ssh_key::encoding::Decoder::new(signature_blob.as_slice()).unwrap();
+            let signature =
+                <ssh_key::Signature as ssh_key::encoding::Decode>::decode(&mut signature_reader)
+                    .unwrap();
+            signature_reader.ensure_finished().unwrap();
             Verifier::verify(&expected_key, &session_id, &signature).unwrap();
 
             fake_agent
