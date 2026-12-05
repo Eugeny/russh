@@ -1092,9 +1092,30 @@ impl<H: Handler> Future for RunningSession<H> {
 /// Start a single connection in the background.
 pub async fn run_stream<H, R>(
     config: Arc<Config>,
-    mut stream: R,
+    stream: R,
     handler: H,
 ) -> Result<RunningSession<H>, H::Error>
+where
+    H: Handler + Send + 'static,
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (handle, session) = start_stream(config, stream, handler).await?;
+    let join = russh_util::runtime::spawn(session);
+    Ok(RunningSession { handle, join })
+}
+
+/// Like [run_stream], but returns the session future instead of spawning a new task. The caller must poll the future for the session to make progress. Dropping the future drops the stream and ends the session
+pub async fn start_stream<H, R>(
+    config: Arc<Config>,
+    mut stream: R,
+    handler: H,
+) -> Result<
+    (
+        Handle,
+        impl Future<Output = Result<(), H::Error>> + Send + 'static,
+    ),
+    H::Error,
+>
 where
     H: Handler + Send + 'static,
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1130,9 +1151,7 @@ where
 
     session.begin_rekey()?;
 
-    let join = russh_util::runtime::spawn(session.run(stream, handler));
-
-    Ok(RunningSession { handle, join })
+    Ok((handle, session.run(stream, handler)))
 }
 
 async fn read_ssh_id<R: AsyncRead + Unpin>(

@@ -1127,8 +1127,8 @@ pub(crate) mod raw_no_crypto {
     }
 
     async fn ignore_during_initial_kex(kex_names: &[&str]) -> ServerSignal {
-        let mut session = RawSession::connect_without_kex_with_config(strict_kex_server_config())
-            .await;
+        let mut session =
+            RawSession::connect_without_kex_with_config(strict_kex_server_config()).await;
         session
             .send_packet(&real_kexinit_payload(kex_names))
             .await
@@ -1796,7 +1796,10 @@ mod rekey_under_load {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            server::run_stream(config, socket, Echo).await.unwrap().await
+            server::run_stream(config, socket, Echo)
+                .await
+                .unwrap()
+                .await
         });
 
         let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
@@ -1855,5 +1858,46 @@ mod rekey_under_load {
         writer.await.unwrap();
 
         assert!(echoed == payload, "echoed data differs from what was sent");
+    }
+}
+
+mod attached_server_session {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::server;
+
+    struct NoAuth;
+
+    impl server::Handler for NoAuth {
+        type Error = crate::Error;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_session_future_closes_the_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = Arc::new(server::Config {
+            inactivity_timeout: None,
+            ..Default::default()
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let (_handle, session) = server::start_stream(config, socket, NoAuth).await.unwrap();
+        // The client never sends KEXINIT, so the session stays pending
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), session)
+                .await
+                .is_err()
+        );
+
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut rest));
+        read.await.expect("stream still open").unwrap();
     }
 }
