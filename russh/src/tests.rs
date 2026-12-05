@@ -330,8 +330,8 @@ mod channels {
 
     #[tokio::test]
     async fn test_auth_banner_is_sent_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct Client(Arc<AtomicUsize>);
 
@@ -838,7 +838,9 @@ mod channels {
         )
         .await;
 
-        received.try_recv().expect("server never saw the pty request")
+        received
+            .try_recv()
+            .expect("server never saw the pty request")
     }
 }
 
@@ -999,9 +1001,7 @@ pub(crate) mod raw_no_crypto {
             Self::connect_without_kex_with_config(no_crypto_server_config()).await
         }
 
-        pub(crate) async fn connect_without_kex_with_config(
-            config: Arc<server::Config>,
-        ) -> Self {
+        pub(crate) async fn connect_without_kex_with_config(config: Arc<server::Config>) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let events = Arc::new(Mutex::new(Vec::new()));
