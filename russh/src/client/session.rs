@@ -113,6 +113,7 @@ impl Session {
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 map_err!(msg::CHANNEL_REQUEST.encode(&mut enc.write))?;
@@ -161,6 +162,7 @@ impl Session {
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -186,6 +188,7 @@ impl Session {
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -207,6 +210,7 @@ impl Session {
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -227,6 +231,7 @@ impl Session {
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -245,6 +250,7 @@ impl Session {
     pub fn signal(&mut self, channel: ChannelId, signal: Sig) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -265,6 +271,7 @@ impl Session {
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -288,6 +295,7 @@ impl Session {
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
@@ -573,6 +581,7 @@ impl Session {
     ) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
