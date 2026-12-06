@@ -627,14 +627,16 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
-                let target = self.common.config.window_size;
+                let target = self.target_window_size;
                 #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
                     if enc.adjust_window_size(channel_num, &data, target)? {
                         let next_window =
                             client.adjust_window(channel_num, self.target_window_size);
                         if next_window > 0 {
-                            self.target_window_size = next_window
+                            self.target_window_size = next_window;
+                            self.max_target_window_size =
+                                self.max_target_window_size.max(next_window);
                         }
                     }
                 }
@@ -655,14 +657,16 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
-                let target = self.common.config.window_size;
+                let target = self.target_window_size;
                 #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
                     if enc.adjust_window_size(channel_num, &data, target)? {
                         let next_window =
                             client.adjust_window(channel_num, self.target_window_size);
                         if next_window > 0 {
-                            self.target_window_size = next_window
+                            self.target_window_size = next_window;
+                            self.max_target_window_size =
+                                self.max_target_window_size.max(next_window);
                         }
                     }
                 }

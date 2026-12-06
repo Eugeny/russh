@@ -536,8 +536,10 @@ pub trait Handler: Sized {
         async { Ok(()) }
     }
 
-    /// Called when this server adjusts the network window. Return the
-    /// next target window.
+    /// Called when this server adjusts a channel's window, with the current
+    /// target window. Return the target for later adjustments, on all
+    /// channels, or 0 to keep the current one. New channels still open with
+    /// `Config::window_size`.
     #[allow(unused_variables)]
     fn adjust_window(&mut self, channel: ChannelId, current: u32) -> u32 {
         current
@@ -1138,6 +1140,7 @@ where
     let common = read_ssh_id(config, &mut stream).await?;
     let mut session = Session {
         target_window_size: common.config.window_size,
+        max_target_window_size: common.config.window_size,
         common,
         priority_receiver,
         receiver,
@@ -1246,9 +1249,8 @@ async fn reply<H: Handler + Send>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u64);
+                if session.pending_len > 2 * u64::from(session.max_target_window_size) {
                     return Err(crate::Error::Pending.into());
                 }
             }

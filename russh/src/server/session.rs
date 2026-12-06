@@ -24,8 +24,11 @@ pub struct Session {
     pub(crate) priority_receiver: UnboundedReceiver<Msg>,
     pub(crate) receiver: Receiver<Msg>,
     pub(crate) target_window_size: u32,
+    /// The largest `target_window_size` so far, which bounds what the client
+    /// may have in flight on a channel.
+    pub(crate) max_target_window_size: u32,
     pub(crate) pending_reads: Vec<Vec<u8>>,
-    pub(crate) pending_len: u32,
+    pub(crate) pending_len: u64,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
@@ -1668,6 +1671,7 @@ mod tests {
             priority_receiver,
             receiver,
             target_window_size: config.window_size,
+            max_target_window_size: config.window_size,
             pending_reads: Vec::new(),
             pending_len: 0,
             channels: HashMap::new(),
