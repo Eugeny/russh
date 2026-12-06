@@ -910,6 +910,7 @@ mod tests {
 
         Session {
             target_window_size: config.window_size,
+            max_target_window_size: config.window_size,
             common: CommonSession {
                 packet_writer: PacketWriter::clear(),
                 auth_user: String::new(),
@@ -1578,7 +1579,8 @@ impl Session {
                     if enc.adjust_window_size(channel_num, &data, target)? {
                         let window = handler.adjust_window(channel_num, self.target_window_size);
                         if window > 0 {
-                            self.target_window_size = window
+                            self.target_window_size = window;
+                            self.max_target_window_size = self.max_target_window_size.max(window);
                         }
                     }
                 }

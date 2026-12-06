@@ -93,8 +93,11 @@ pub struct Session {
     sender: UnboundedSender<Reply>,
     channels: HashMap<ChannelId, ChannelRef>,
     target_window_size: u32,
+    /// The largest `target_window_size` so far, which bounds what the server
+    /// may have in flight on a channel.
+    max_target_window_size: u32,
     pending_reads: Vec<Vec<u8>>,
-    pending_len: u32,
+    pending_len: u64,
     priority_sender: UnboundedSender<Msg>,
     priority_receiver: UnboundedReceiver<Msg>,
     inbound_channel_sender: Sender<Msg>,
@@ -1351,6 +1354,7 @@ impl Session {
             sender,
             kex: SessionKexState::Idle,
             target_window_size,
+            max_target_window_size: target_window_size,
             priority_sender,
             priority_receiver,
             inbound_channel_sender,
@@ -2027,9 +2031,8 @@ async fn reply<H: Handler>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u64);
+                if session.pending_len > 2 * u64::from(session.max_target_window_size) {
                     return Err(crate::Error::Pending.into());
                 }
             }
@@ -2453,6 +2456,100 @@ mod tests {
 
         session.initiate_rekey().unwrap();
         assert!(session.kex.active());
+    }
+
+    struct WindowHandler(u32);
+
+    impl Handler for WindowHandler {
+        type Error = crate::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        fn adjust_window(&mut self, _: ChannelId, _: u32) -> u32 {
+            self.0
+        }
+    }
+
+    fn open_channel(session: &mut Session) -> ChannelId {
+        let window = session.common.config.window_size;
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.state = EncryptedState::Authenticated;
+        let channel = enc.new_channel(window, 32768);
+        enc.channels.get_mut(&channel).unwrap().confirmed = true;
+        channel
+    }
+
+    /// Feeds `len` bytes of `CHANNEL_DATA` (a packet 9 bytes longer).
+    async fn receive_data(
+        session: &mut Session,
+        handler: &mut WindowHandler,
+        channel: ChannelId,
+        len: u32,
+    ) -> Result<(), crate::Error> {
+        let mut packet = vec![msg::CHANNEL_DATA];
+        channel.encode(&mut packet).unwrap();
+        vec![0; len as usize].as_slice().encode(&mut packet).unwrap();
+        let mut pkt = IncomingSshPacket {
+            buffer: packet,
+            seqn: Wrapping(0),
+        };
+        super::reply(session, handler, &mut None, &mut pkt).await
+    }
+
+    #[tokio::test]
+    async fn window_adjust_grants_the_window_the_handler_returns() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        let channel = open_channel(&mut session);
+        let window = session.common.config.window_size;
+        let mut handler = WindowHandler(4 * window);
+
+        // The handler's answer applies from the next adjust on.
+        for (len, granted) in [(window / 2 + 1, window), (1, 4 * window)] {
+            receive_data(&mut session, &mut handler, channel, len)
+                .await
+                .unwrap();
+            let enc = session.common.encrypted.as_ref().unwrap();
+            assert_eq!(enc.sender_window_size(channel), granted as usize);
+        }
+    }
+
+    #[tokio::test]
+    async fn rekey_accepts_up_to_twice_the_largest_target() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(&mut session, crate::Limits::default());
+        let channel = open_channel(&mut session);
+        let window = session.common.config.window_size;
+        let mut handler = WindowHandler(4 * window);
+        receive_data(&mut session, &mut handler, channel, window / 2 + 1)
+            .await
+            .unwrap();
+        receive_data(&mut session, &mut handler, channel, 1)
+            .await
+            .unwrap();
+
+        // The server was granted 4x; a smaller target does not take it back.
+        handler.0 = window / 4;
+        session.initiate_rekey().unwrap();
+        receive_data(&mut session, &mut handler, channel, 3 * window)
+            .await
+            .unwrap();
+        assert_eq!(session.target_window_size, window / 4);
+
+        // Beyond the channel's window now: up to the limit, then over it.
+        let limit = 2 * 4 * u64::from(window);
+        let rest = limit - session.pending_len - 9;
+        receive_data(&mut session, &mut handler, channel, rest as u32)
+            .await
+            .unwrap();
+        assert!(matches!(
+            receive_data(&mut session, &mut handler, channel, 0).await,
+            Err(crate::Error::Pending)
+        ));
     }
 
     /// Drives the client event loop on one end of an in-memory stream and
@@ -3228,8 +3325,10 @@ pub trait Handler: Sized + Send {
         async { Ok(()) }
     }
 
-    /// Called when this client adjusts the network window. Return the
-    /// next target window and maximum packet size.
+    /// Called when this client adjusts a channel's window, with the current
+    /// target window. Return the target for later adjustments, on all
+    /// channels, or 0 to keep the current one. New channels still open with
+    /// `Config::window_size`.
     #[allow(unused_variables)]
     fn adjust_window(&mut self, channel: ChannelId, window: u32) -> u32 {
         window
