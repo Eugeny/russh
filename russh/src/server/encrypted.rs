@@ -1191,7 +1191,8 @@ impl Encrypted {
                 debug!("is_real = {is_real:?}");
 
                 // The algorithm named in the request (RFC 4252 §7). For a
-                // certificate, the signature algorithm its type maps to.
+                // certificate, the signature algorithm its type maps to. Only
+                // the algorithms of `Preferred::key` may authenticate.
                 let requested_algo = match pk_or_cert {
                     PublicKeyOrCertificate::PublicKey { .. } => {
                         ssh_key::Algorithm::new(&pubkey_algo)
@@ -1200,26 +1201,15 @@ impl Encrypted {
                         ssh_key::Algorithm::new_certificate_ext(&pubkey_algo)
                     }
                 };
-
-                // Refuse a key, or a certificate signed by a CA, whose algorithm
-                // is not in `Preferred::key`, before any signature check: the
-                // CA signature is verified before the handler can refuse it.
-                let ca_algo = match pk_or_cert {
-                    PublicKeyOrCertificate::Certificate(ref cert) => {
-                        Some(cert.signature().algorithm())
+                let algorithm = match requested_algo {
+                    Ok(algo) if preferred_keys.contains(&algo) => algo,
+                    _ => {
+                        debug!("public key algorithm not in Preferred::key: {pubkey_algo:?}");
+                        auth_user.clear();
+                        reject_auth_request(until, &mut self.write, auth_request).await?;
+                        return Ok(());
                     }
-                    PublicKeyOrCertificate::PublicKey { .. } => None,
                 };
-                if !requested_algo
-                    .as_ref()
-                    .is_ok_and(|algo| preferred_keys.contains(algo))
-                    || ca_algo.is_some_and(|algo| !preferred_keys.contains(&algo))
-                {
-                    debug!("public key algorithm not in Preferred::key: {pubkey_algo:?}");
-                    auth_user.clear();
-                    reject_auth_request(until, &mut self.write, auth_request).await?;
-                    return Ok(());
-                }
 
                 // Handle certificates specifically
                 let pubkey = match pk_or_cert {
@@ -1242,6 +1232,15 @@ impl Encrypted {
                                 .unwrap_or_default()
                         {
                             warn!("Certificate is expired or not yet valid");
+                            reject_auth_request(until, &mut self.write, auth_request).await?;
+                            return Ok(());
+                        }
+
+                        // The CA signature is verified before any handler hook,
+                        // so its algorithm must be preferred too.
+                        if !preferred_keys.contains(&cert.signature().algorithm()) {
+                            debug!("certificate CA algorithm not in Preferred::key");
+                            auth_user.clear();
                             reject_auth_request(until, &mut self.write, auth_request).await?;
                             return Ok(());
                         }
@@ -1291,15 +1290,12 @@ impl Encrypted {
                     // RFC 4252 §7 / RFC 8332 §3: the signature must use the
                     // algorithm named in the request. Otherwise a client can
                     // announce rsa-sha2-512 and sign with ssh-rsa (SHA-1).
-                    let algorithm = match requested_algo {
-                        Ok(algo) if algo == sig.algorithm() => algo,
-                        _ => {
-                            debug!("signature algorithm does not match the requested one");
-                            auth_user.clear();
-                            reject_auth_request(until, &mut self.write, auth_request).await?;
-                            return Ok(());
-                        }
-                    };
+                    if sig.algorithm() != algorithm {
+                        debug!("signature algorithm does not match the requested one");
+                        auth_user.clear();
+                        reject_auth_request(until, &mut self.write, auth_request).await?;
+                        return Ok(());
+                    }
 
                     let is_valid = if accepted_probe_matches && user == auth_user {
                         true
@@ -1369,13 +1365,6 @@ impl Encrypted {
                 } else {
                     map_err!(ensure_end(r))?;
                     auth_user.clear();
-                    let Ok(algorithm) = requested_algo else {
-                        // Not reached: decoding the key already parsed this
-                        // name. A signed request would be rejected anyway.
-                        debug!("unknown public key algorithm: {pubkey_algo:?}");
-                        reject_auth_request(until, &mut self.write, auth_request).await?;
-                        return Ok(());
-                    };
                     auth_user.push_str(user);
                     let offer = PublicKeyOffer {
                         public_key: &pubkey,

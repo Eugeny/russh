@@ -58,21 +58,22 @@ impl server::Handler for CountingServer {
     }
 }
 
-enum Credential {
-    Key(PrivateKey),
-    Certificate { key: PrivateKey, ca: PrivateKey },
-}
-
 fn key(algorithm: Algorithm) -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), algorithm).unwrap()
 }
 
-/// Authenticates against a server whose `Preferred::key` is Ed25519 only, and
-/// returns whether it succeeded and how many handler hooks ran.
-async fn login(credential: Credential) -> (bool, usize) {
+#[cfg(feature = "key-ecdsa")]
+const P256: Algorithm = Algorithm::Ecdsa {
+    curve: russh::keys::EcdsaCurve::NistP256,
+};
+
+/// Authenticates against a server whose `Preferred::key` is Ed25519 only, with
+/// `key` or, given a `ca`, a certificate of `key` signed by it. Returns whether
+/// it succeeded and how many handler hooks ran.
+async fn login(key: PrivateKey, ca: Option<PrivateKey>) -> (bool, usize) {
     let mut config = server::Config::default();
     config.preferred.key = Cow::Owned(vec![Algorithm::Ed25519]);
-    config.keys.push(key(Algorithm::Ed25519));
+    config.keys.push(self::key(Algorithm::Ed25519));
     let config = Arc::new(config);
     let handler = CountingServer::default();
     let hook_calls = handler.hook_calls.clone();
@@ -89,31 +90,18 @@ async fn login(credential: Credential) -> (bool, usize) {
     let mut session = client::connect(Arc::new(client::Config::default()), addr, AcceptServerKey)
         .await
         .unwrap();
-    let result = match credential {
-        Credential::Key(key) => {
-            session
-                .authenticate_publickey("alice", PrivateKeyWithHashAlg::new(Arc::new(key), None))
-                .await
-        }
-        Credential::Certificate { key, ca } => {
-            let mut builder = Builder::new_with_random_nonce(
-                &mut rand::rng(),
-                key.public_key().clone(),
-                0,
-                u64::MAX,
-            )
-            .unwrap();
-            builder.cert_type(CertType::User).unwrap();
-            builder.valid_principal("alice").unwrap();
-            let cert = builder.sign(&ca).unwrap();
-            session
-                .authenticate_openssh_cert(
-                    "alice",
-                    PrivateKeyWithHashAlg::new(Arc::new(key), None),
-                    cert,
-                )
-                .await
-        }
+    let cert = ca.map(|ca| {
+        let mut builder =
+            Builder::new_with_random_nonce(&mut rand::rng(), key.public_key().clone(), 0, u64::MAX)
+                .unwrap();
+        builder.cert_type(CertType::User).unwrap();
+        builder.valid_principal("alice").unwrap();
+        builder.sign(&ca).unwrap()
+    });
+    let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+    let result = match cert {
+        Some(cert) => session.authenticate_openssh_cert("alice", key, cert).await,
+        None => session.authenticate_publickey("alice", key).await,
     }
     .unwrap();
     (result.success(), hook_calls.load(Ordering::SeqCst))
@@ -121,40 +109,26 @@ async fn login(credential: Credential) -> (bool, usize) {
 
 #[tokio::test]
 async fn accepts_a_preferred_key() {
-    let (success, _) = login(Credential::Key(key(Algorithm::Ed25519))).await;
-    assert!(success);
+    assert!(login(key(Algorithm::Ed25519), None).await.0);
 }
 
 #[cfg(feature = "key-ecdsa")]
 #[tokio::test]
 async fn refuses_another_key_before_the_handler() {
-    let p256 = Algorithm::Ecdsa {
-        curve: russh::keys::EcdsaCurve::NistP256,
-    };
-    assert_eq!(login(Credential::Key(key(p256))).await, (false, 0));
+    assert_eq!(login(key(P256), None).await, (false, 0));
 }
 
 #[tokio::test]
 async fn accepts_a_certificate_from_a_preferred_ca() {
-    let credential = Credential::Certificate {
-        key: key(Algorithm::Ed25519),
-        ca: key(Algorithm::Ed25519),
-    };
-    let (success, _) = login(credential).await;
-    assert!(success);
+    let ca = key(Algorithm::Ed25519);
+    assert!(login(key(Algorithm::Ed25519), Some(ca)).await.0);
 }
 
 #[cfg(feature = "key-ecdsa")]
 #[tokio::test]
 async fn refuses_a_certificate_from_another_ca_before_the_handler() {
-    let p256 = Algorithm::Ecdsa {
-        curve: russh::keys::EcdsaCurve::NistP256,
-    };
-    let credential = Credential::Certificate {
-        key: key(Algorithm::Ed25519),
-        ca: key(p256),
-    };
-    assert_eq!(login(credential).await, (false, 0));
+    let ca = key(P256);
+    assert_eq!(login(key(Algorithm::Ed25519), Some(ca)).await, (false, 0));
 }
 
 #[test]
