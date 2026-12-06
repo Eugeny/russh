@@ -441,9 +441,12 @@ impl Session {
     }
 
     pub fn send_keepalive(&mut self, want_reply: bool) -> Result<(), crate::Error> {
-        self.open_global_requests
-            .push_back(crate::session::GlobalRequestResponse::Keepalive);
         if let Some(ref mut enc) = self.common.encrypted {
+            // No reply comes back unless one was asked for.
+            if want_reply {
+                self.open_global_requests
+                    .push_back(crate::session::GlobalRequestResponse::Keepalive);
+            }
             push_packet!(enc.write, {
                 msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
                 "keepalive@openssh.com".encode(&mut enc.write)?;
@@ -467,9 +470,11 @@ impl Session {
     }
 
     pub fn no_more_sessions(&mut self, want_reply: bool) -> Result<(), crate::Error> {
-        self.open_global_requests
-            .push_back(crate::session::GlobalRequestResponse::NoMoreSessions);
         if let Some(ref mut enc) = self.common.encrypted {
+            if want_reply {
+                self.open_global_requests
+                    .push_back(crate::session::GlobalRequestResponse::NoMoreSessions);
+            }
             push_packet!(enc.write, {
                 msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
                 "no-more-sessions@openssh.com".encode(&mut enc.write)?;
