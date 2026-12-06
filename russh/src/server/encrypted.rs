@@ -114,6 +114,7 @@ impl Session {
                     buf,
                     &mut r,
                     &mut self.common.auth_user,
+                    &self.common.config.preferred.key,
                 )
                 .await?;
                 self.common.auth_attempts += 1;
@@ -894,7 +895,7 @@ mod tests {
         config.preferred = Preferred {
             host_key_certificates: Cow::Borrowed(&[]),
             kex: Cow::Owned(vec![KEX_NONE]),
-            key: Cow::Owned(vec![ssh_key::Algorithm::Ed25519]),
+            key: Preferred::DEFAULT.key,
             cipher: Cow::Owned(vec![cipher::NONE]),
             mac: Cow::Owned(vec![mac::NONE]),
             compression: Cow::Owned(vec![compression::NONE]),
@@ -977,6 +978,7 @@ fn server_accept_service(
 
 impl Encrypted {
     /// Returns false iff the request was rejected.
+    #[allow(clippy::too_many_arguments)]
     async fn server_read_auth_request<H: Handler + Send>(
         &mut self,
         mut until: Instant,
@@ -985,6 +987,7 @@ impl Encrypted {
         original_packet: &[u8],
         r: &mut Decoder<&[u8]>,
         auth_user: &mut String,
+        preferred_keys: &[ssh_key::Algorithm],
     ) -> Result<(), H::Error> {
         // https://tools.ietf.org/html/rfc4252#section-5
         let user = map_err!(String::decode(r))?;
@@ -1075,6 +1078,7 @@ impl Encrypted {
                     auth_user,
                     &user,
                     r,
+                    preferred_keys,
                 )
                 .await
             } else if method == "none" {
@@ -1158,6 +1162,7 @@ thread_local! {
 }
 
 impl Encrypted {
+    #[allow(clippy::too_many_arguments)]
     async fn server_read_auth_request_pk<H: Handler + Send>(
         &mut self,
         until: Instant,
@@ -1166,6 +1171,7 @@ impl Encrypted {
         auth_user: &mut String,
         user: &str,
         r: &mut Decoder<&[u8]>,
+        preferred_keys: &[ssh_key::Algorithm],
     ) -> Result<(), H::Error> {
         let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state {
             a
@@ -1183,6 +1189,37 @@ impl Encrypted {
         match key_or_cert {
             Ok(pk_or_cert) => {
                 debug!("is_real = {is_real:?}");
+
+                // The algorithm named in the request (RFC 4252 §7). For a
+                // certificate, the signature algorithm its type maps to.
+                let requested_algo = match pk_or_cert {
+                    PublicKeyOrCertificate::PublicKey { .. } => {
+                        ssh_key::Algorithm::new(&pubkey_algo)
+                    }
+                    PublicKeyOrCertificate::Certificate(_) => {
+                        ssh_key::Algorithm::new_certificate_ext(&pubkey_algo)
+                    }
+                };
+
+                // Refuse a key, or a certificate signed by a CA, whose algorithm
+                // is not in `Preferred::key`, before any signature check: the
+                // CA signature is verified before the handler can refuse it.
+                let ca_algo = match pk_or_cert {
+                    PublicKeyOrCertificate::Certificate(ref cert) => {
+                        Some(cert.signature().algorithm())
+                    }
+                    PublicKeyOrCertificate::PublicKey { .. } => None,
+                };
+                if !requested_algo
+                    .as_ref()
+                    .is_ok_and(|algo| preferred_keys.contains(algo))
+                    || ca_algo.is_some_and(|algo| !preferred_keys.contains(&algo))
+                {
+                    debug!("public key algorithm not in Preferred::key: {pubkey_algo:?}");
+                    auth_user.clear();
+                    reject_auth_request(until, &mut self.write, auth_request).await?;
+                    return Ok(());
+                }
 
                 // Handle certificates specifically
                 let pubkey = match pk_or_cert {
@@ -1218,17 +1255,6 @@ impl Encrypted {
 
                         // Use certificate's public key for authentication
                         PublicKey::new(cert.public_key().clone(), "")
-                    }
-                };
-
-                // The algorithm named in the request (RFC 4252 §7). For a
-                // certificate, the signature algorithm its type maps to.
-                let requested_algo = match pk_or_cert {
-                    PublicKeyOrCertificate::PublicKey { .. } => {
-                        ssh_key::Algorithm::new(&pubkey_algo)
-                    }
-                    PublicKeyOrCertificate::Certificate(_) => {
-                        ssh_key::Algorithm::new_certificate_ext(&pubkey_algo)
                     }
                 };
 

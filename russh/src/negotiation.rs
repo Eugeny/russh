@@ -75,7 +75,8 @@ impl Names {
 pub struct Preferred {
     /// Preferred key exchange algorithms.
     pub kex: Cow<'static, [kex::Name]>,
-    /// Preferred host & public key algorithms.
+    /// Preferred host & public key algorithms. A server also refuses user
+    /// authentication with a key, or a certificate CA, of another algorithm.
     pub key: Cow<'static, [Algorithm]>,
     /// Host-key algorithms for which to also advertise the OpenSSH
     /// certificate variant (`*-cert-v01@openssh.com`), most preferred first.
@@ -276,6 +277,9 @@ impl Preferred {
             Algorithm::MlDsa44Ed25519,
             #[cfg(feature = "key-mldsa")]
             Algorithm::MlDsa87P384,
+            Algorithm::SkEd25519,
+            #[cfg(feature = "key-ecdsa")]
+            Algorithm::SkEcdsaSha2NistP256,
         ]),
         cipher: Cow::Borrowed(CIPHER_ORDER),
         mac: Cow::Borrowed(SAFE_HMAC_ORDER),
