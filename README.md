@@ -39,8 +39,8 @@ Russh requires exactly one crypto backend. Enable the `aws-lc-rs` or `ring` crat
 # aws-lc-rs (default in most setups)
 russh = { version = "0.63", features = ["aws-lc-rs"] }
 
-# or ring (keep `flate2` and `rsa` when disabling default features)
-russh = { version = "0.63", default-features = false, features = ["ring", "flate2", "rsa"] }
+# or ring (minimal Ed25519 + Curve25519 + ChaCha20-Poly1305 profile)
+russh = { version = "0.63", default-features = false, features = ["ring"] }
 ```
 
 ## Supported algorithms
@@ -49,37 +49,44 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 
 ### Key exchange
 
+* Tagged with the corresponding crate feature 
+
 **Recommended**
 
-- `mlkem768x25519-sha256` (post-quantum hybrid)
+- `mlkem768x25519-sha256` (post-quantum hybrid) - `kex-mlkem`
+- `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384` (post-quantum hybrid, RFC 10042, opt in) - `kex-mlkem-nistp`
+- `sntrup761x25519-sha512`, `sntrup761x25519-sha512@openssh.com` (post-quantum hybrid) - `kex-sntrup`, off by default
 - `curve25519-sha256`, `curve25519-sha256@libssh.org`
-- `diffie-hellman-group-exchange-sha256` (GEX)
-- `diffie-hellman-group18-sha512`, `diffie-hellman-group17-sha512`, `diffie-hellman-group16-sha512`, `diffie-hellman-group15-sha512`
-- `diffie-hellman-group14-sha256`
+- `diffie-hellman-group-exchange-sha256` (GEX) - `kex-dh`
+- `diffie-hellman-group18-sha512`, `diffie-hellman-group17-sha512`, `diffie-hellman-group16-sha512`, `diffie-hellman-group15-sha512` - `kex-dh`
+- `diffie-hellman-group14-sha256` - `kex-dh`
 - OpenSSH strict key exchange (Terrapin mitigation)
+- Extension negotiation (`ext-info-c`, `ext-info-s`, RFC 8308)
 - Programmatic group choice support for DH-GEX
 
 **Legacy**
 
-- `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521`
-- `diffie-hellman-group14-sha1`
-- `diffie-hellman-group1-sha1`
-- `diffie-hellman-group-exchange-sha1` (GEX)
+- `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521` - `kex-ecdh`
+- `diffie-hellman-group14-sha1` - `kex-dh` + `hash-sha1`
+- `diffie-hellman-group1-sha1` - `kex-dh` + `hash-sha1`
+- `diffie-hellman-group-exchange-sha1` (GEX) - `kex-dh` + `hash-sha1`
 
 ### Ciphers
 
 **Recommended**
 
 - `chacha20-poly1305@openssh.com`
-- `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`
-- `aes256-ctr`, `aes192-ctr`, `aes128-ctr`
+- `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com` - `cipher-aes-gcm`
+- `aes256-ctr`, `aes192-ctr`, `aes128-ctr` - `cipher-aes-ctr`
 
 **Legacy**
 
-- `aes256-cbc`, `aes192-cbc`, `aes128-cbc`
-- `3des-cbc` (requires the `des` crate feature)
+- `aes256-cbc`, `aes192-cbc`, `aes128-cbc` - `cipher-aes-cbc`
+- `3des-cbc` - `cipher-3des` (also enables `cipher-aes-cbc`), off by default
 
 ### MACs
+
+* Only compiled with `cipher-aes-ctr` or `cipher-aes-cbc` (other ciphers do not need a MAC)
 
 **Recommended**
 
@@ -88,23 +95,28 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 
 **Legacy**
 
-- `hmac-sha1-etm@openssh.com`
-- `hmac-sha1`
+- `hmac-sha1-etm@openssh.com` - `hash-sha1`
+- `hmac-sha1` - `hash-sha1`
 
 ### Compression
 
 - `none`
-- `zlib`, `zlib@openssh.com` (requires the `flate2` crate feature, on by default)
+- `zlib`, `zlib@openssh.com` - `flate2`
 
 ### Host keys & public-key authentication
 
 **Recommended**
 
+- `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384` (post-quantum hybrid) - `key-mldsa`
 - `ssh-ed25519`
-- `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`
-- `rsa-sha2-256`, `rsa-sha2-512`
-- `ssh-rsa` (SHA-1)
+- `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` - `key-ecdsa`
+- `rsa-sha2-256`, `rsa-sha2-512` - `key-rsa`
+- `ssh-rsa` (SHA-1) - `key-rsa`
 - OpenSSH certificates
+
+**Legacy**
+
+- `ssh-dss` - `key-dsa`, off by default
 
 ### Authentication methods
 
@@ -124,7 +136,9 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 - OpenSSH agent forwarding channels
 - OpenSSH keepalive request handling
 - OpenSSH `server-sig-algs` extension
-- PuTTY PPK key format
+- Passphrase-protected OpenSSH and PKCS#8 keys (`key-encryption`)
+- PuTTY PPK key format (`key-encryption`)
+- Hashed `known_hosts` entries (`hash-sha1`)
 - Pageant support (Windows)
 
 ## Safety
@@ -183,6 +197,8 @@ Exceptions are reviewed and justified manually.
   - Uses `russh::client` for connections, jump hosts, SOCKS/HTTP/command proxies and SFTP.
 - [react-native-ssh](https://github.com/osuki-dev/react-native-ssh) - Native SSH client for React Native and Expo.
   - Uses `russh::client` as the SSH transport implementation behind Nitro Modules bindings.
+- [Termalin](https://termal.in) - Cross-platform SSH client with SFTP, a database client and a built-in MCP server for AI agents (closed source).
+  - Uses `russh::client` and `russh_sftp::client` for terminals, port forwarding and file transfers in its desktop and mobile apps.
 
 ## History
 
@@ -322,6 +338,7 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/d
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/t8y2"><img src="https://avatars.githubusercontent.com/u/77960507?v=4?s=100" width="100px;" alt="t8y2"/><br /><sub><b>t8y2</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=t8y2" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/mdevolde"><img src="https://avatars.githubusercontent.com/u/73021358?v=4?s=100" width="100px;" alt="mdevolde"/><br /><sub><b>mdevolde</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=mdevolde" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/Eric-D"><img src="https://avatars.githubusercontent.com/u/3263894?v=4?s=100" width="100px;" alt="Eric-D"/><br /><sub><b>Eric-D</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=Eric-D" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/gugahartmann"><img src="https://avatars.githubusercontent.com/u/157382509?v=4?s=100" width="100px;" alt="gugahartmann"/><br /><sub><b>gugahartmann</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=gugahartmann" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>

@@ -47,8 +47,8 @@ use futures::task::{Context, Poll};
 use kex::ClientKex;
 use log::{debug, error, trace, warn};
 use russh_util::time::Instant;
-use ssh_encoding::{Decode, Encode};
-use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
+use ssh_encoding::{Decode, Decoder, Encode};
+use ssh_key::{Algorithm, Certificate, HashAlg, PublicKey};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::pin;
 use tokio::sync::mpsc::{
@@ -103,6 +103,8 @@ pub struct Session {
     server_sig_algs: Option<Vec<Algorithm>>,
     /// Number of EXT_INFO messages received (RFC 8308 allows at most two).
     ext_info_count: u8,
+    /// USERAUTH_REQUESTs sent and not yet answered with success or failure
+    pending_auth_requests: usize,
     /// Host key or certificate accepted in the most recent successful key
     /// exchange: set once [`Handler::check_server_key`] accepts the server,
     /// and replaced whenever [`Handler::check_server_key_rekey`] accepts a
@@ -125,7 +127,6 @@ enum Reply {
         proceed_with_methods: MethodSet,
         partial_success: bool,
     },
-    ChannelOpenFailure,
     SignRequest {
         key: ssh_key::PublicKey,
         data: Vec<u8>,
@@ -512,11 +513,36 @@ impl<H: Handler> Handle<H> {
         self.wait_recv_reply().await
     }
 
+    /// Perform public key-based SSH authentication without first probing
+    /// whether the server accepts the key.
+    ///
+    /// Some servers reject the unsigned probe
+    pub async fn authenticate_publickey_direct<U: Into<String>>(
+        &mut self,
+        user: U,
+        key: PrivateKeyWithHashAlg,
+    ) -> Result<AuthResult, crate::Error> {
+        let user = user.into();
+        self.sender
+            .send(Msg::Authenticate {
+                user,
+                method: auth::Method::PublicKeyDirect { key },
+            })
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        self.wait_recv_reply().await
+    }
+
     /// Perform public OpenSSH Certificate-based SSH authentication
+    ///
+    /// For RSA keys, the hash algorithm of `key` is used for both the
+    /// certificate type in the request and the signature.
+    /// [`Handle::best_supported_rsa_hash`] returns the best hash the server
+    /// supports
     pub async fn authenticate_openssh_cert<U: Into<String>>(
         &mut self,
         user: U,
-        key: Arc<PrivateKey>,
+        key: PrivateKeyWithHashAlg,
         cert: Certificate,
     ) -> Result<AuthResult, crate::Error> {
         let user = user.into();
@@ -1346,6 +1372,7 @@ impl Session {
             open_global_requests: VecDeque::new(),
             server_sig_algs: None,
             ext_info_count: 0,
+            pending_auth_requests: 0,
             accepted_server_key: None,
         }
     }
@@ -1602,7 +1629,7 @@ impl Session {
         &mut self,
         pkt: &IncomingSshPacket,
     ) -> Result<RemoteDisconnectInfo, Error> {
-        let mut r = &pkt.buffer[..];
+        let mut r = Decoder::new(&pkt.buffer[..])?;
         u8::decode(&mut r)?; // skip message type
         self.common.disconnected = true;
 
@@ -2154,13 +2181,14 @@ async fn reply<H: Handler>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     #[cfg(feature = "flate2")]
     use std::io::Write;
     use std::num::Wrapping;
     use std::sync::Arc;
 
     use ssh_encoding::Encode;
+    use ssh_key::PrivateKey;
     use tokio::sync::mpsc::{channel, unbounded_channel};
 
     use super::*;
@@ -2169,7 +2197,7 @@ mod tests {
     use crate::helpers::EncodedExt;
     use crate::kex::{KEXES, NONE};
     use crate::session::{CommonSession, Encrypted, EncryptedState, Exchange};
-    use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer};
+    use crate::sshbuffer::{PacketWriter, SSHBuffer};
     use crate::{CryptoVec, cipher, mac};
 
     struct TestHandler;
@@ -2196,7 +2224,7 @@ mod tests {
         let auth_request = AuthRequest::new(&Method::KeyboardInteractive {
             submethods: String::new(),
         });
-        let session = Session::new(
+        let mut session = Session::new(
             config.window_size,
             CommonSession {
                 auth_user: "user".to_owned(),
@@ -2238,6 +2266,7 @@ mod tests {
             receiver,
             reply_sender,
         );
+        session.pending_auth_requests = 1;
         (session, sender, reply_receiver)
     }
 
@@ -2286,7 +2315,7 @@ mod tests {
 
         let written = session.common.encrypted.as_ref().unwrap().write.to_vec();
         let packet_len = u32::from_be_bytes(written[..4].try_into().unwrap()) as usize;
-        let mut payload = &written[4..4 + packet_len];
+        let mut payload = Decoder::new(&written[4..4 + packet_len]).unwrap();
 
         assert_eq!(
             u8::decode(&mut payload).unwrap(),
@@ -2305,7 +2334,7 @@ mod tests {
             Vec::<u8>::decode(&mut payload).unwrap(),
             host_key.public_key().to_bytes().unwrap()
         );
-        assert!(payload.is_empty());
+        assert!(payload.is_finished());
 
         assert!(matches!(
             session.open_global_requests.front(),
@@ -2324,6 +2353,25 @@ mod tests {
         assert!(matches!(reply.try_recv(), Ok(Ok(()))));
         assert!(session.common.encrypted.as_ref().unwrap().write.is_empty());
         assert!(session.open_global_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsolicited_userauth_failure_is_rejected() {
+        let (mut session, _sender, mut replies) = keyboard_interactive_session();
+        let mut packet = vec![msg::USERAUTH_FAILURE];
+        "password".encode(&mut packet).unwrap();
+        0u8.encode(&mut packet).unwrap();
+
+        session
+            .process_packet(&mut TestHandler, &packet)
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.process_packet(&mut TestHandler, &packet).await,
+            Err(crate::Error::Inconsistent)
+        ));
+        assert!(matches!(replies.try_recv(), Ok(Reply::AuthFailure { .. })));
+        assert!(replies.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2401,6 +2449,23 @@ mod tests {
             reply.try_recv(),
             Ok(Err(crate::Error::RequestDenied))
         ));
+    }
+
+    #[tokio::test]
+    async fn global_request_is_answered_only_if_it_wants_a_reply() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        for want_reply in [0, 1] {
+            let packet = [msg::GLOBAL_REQUEST, 0, 0, 0, 1, b'x', want_reply];
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            session.common.encrypted.as_ref().unwrap().write,
+            [0, 0, 0, 1, msg::REQUEST_FAILURE]
+        );
     }
 
     /// `keyboard_interactive_session` negotiates the `none` kex, which cannot

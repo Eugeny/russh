@@ -17,16 +17,10 @@ rand = { version = "0.10", features = ["thread_rng"] }
 sha1 = { version = "0.11", features = ["oid"] }
 sha2 = { version = "0.11", features = ["oid"] }
 signature = "3"
-ssh-encoding = { version = "0.3", features = ["bytes"] }
-ssh-key = { version = "=0.7.0-rc.11", features = [
-    "ed25519",
-    "p256",
-    "p384",
-    "p521",
-    "encryption",
-    "ppk",
-    "sha1",
-] }
+ssh-encoding = { version = "=0.4.0-rc.2", features = ["bytes"] }
+# Optional algorithm and key-encryption features are turned on by `russh`'s
+# default-on features so turning them off drops those crates from the build.
+ssh-key = { version = "=0.7.0-rc.13", features = ["ed25519"] }
 thiserror = "2.0.18"
 tokio = { version = "1.17.0" }
 tokio-stream = { version = "0.1.3", features = ["net", "sync"] }

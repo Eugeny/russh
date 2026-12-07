@@ -32,7 +32,7 @@ mod limited_string {
     impl<const N: usize> Decode for LimitedString<N> {
         type Error = ssh_encoding::Error;
 
-        fn decode(reader: &mut impl ssh_encoding::Reader) -> Result<Self, Self::Error> {
+        fn decode(reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>) -> Result<Self, Self::Error> {
             reader.read_prefixed(|reader| {
                 let len = reader.remaining_len();
                 if len > N {
@@ -128,7 +128,7 @@ mod name_list {
     }
 
     impl Decode for NameList {
-        fn decode(reader: &mut impl ssh_encoding::Reader) -> Result<Self, ssh_encoding::Error> {
+        fn decode(reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>) -> Result<Self, ssh_encoding::Error> {
             let s = LimitedString::<MAX_NAME_LIST_BYTES>::decode(reader)?;
             Self::from_encoded_string(&s)
         }
@@ -197,25 +197,25 @@ pub(crate) use macros::map_err;
 #[doc(hidden)]
 pub fn sign_with_hash_alg(key: &PrivateKeyWithHashAlg, data: &[u8]) -> ssh_key::Result<Vec<u8>> {
     Ok(match key.key_data() {
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "key-rsa")]
         ssh_key::private::KeypairData::Rsa(rsa_keypair) => {
             let ssh_key::Algorithm::Rsa { hash } = key.algorithm() else {
                 unreachable!();
             };
             signature::Signer::try_sign(&(rsa_keypair, hash), data)?.encoded()?
         }
-        // With the `rsa` feature off the RSA arm above is compiled out. The
+        // With the `key-rsa` feature off the RSA arm above is compiled out. The
         // catch-all cannot honour the negotiated hash, so it fails with
         // `Rsa { hash: None }` only after the peer has accepted the key
         // (USERAUTH_PK_OK) -- a confusing error that points at the credential,
         // not the build. Fail here instead, naming the missing feature and
         // reporting the algorithm that was actually negotiated.
         // See https://github.com/Eugeny/russh/issues/758.
-        #[cfg(not(feature = "rsa"))]
+        #[cfg(not(feature = "key-rsa"))]
         ssh_key::private::KeypairData::Rsa(_) => {
             log::error!(
-                "cannot sign with an RSA key: russh was built without the `rsa` \
-                 feature (enable it, e.g. `features = [\"rsa\"]`)"
+                "cannot sign with an RSA key: russh was built without the `key-rsa` \
+                 feature (enable it, e.g. `features = [\"key-rsa\"]`)"
             );
             return Err(ssh_key::Error::AlgorithmUnsupported {
                 algorithm: key.algorithm(),
@@ -270,7 +270,7 @@ pub use algorithm::AlgorithmExt;
 
 use crate::keys::key::PrivateKeyWithHashAlg;
 
-#[cfg(all(test, not(feature = "rsa"), any(feature = "ring", feature = "aws-lc-rs")))]
+#[cfg(all(test, not(feature = "key-rsa"), any(feature = "ring", feature = "aws-lc-rs")))]
 mod tests {
     use std::sync::Arc;
 
@@ -278,7 +278,7 @@ mod tests {
 
     use super::*;
 
-    // OpenSSH-format RSA keys parse even with the `rsa` feature off (only
+    // OpenSSH-format RSA keys parse even with the `key-rsa` feature off (only
     // PKCS#1/#8 parsing is gated), so a caller can hold an RSA keypair the
     // signer cannot honour. It must fail loudly rather than sign as SHA-1 and
     // be rejected by the peer after USERAUTH_PK_OK.

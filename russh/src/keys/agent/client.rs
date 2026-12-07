@@ -3,7 +3,7 @@ use core::str;
 use byteorder::{BigEndian, ByteOrder};
 use bytes::Bytes;
 use log::{debug, error};
-use ssh_encoding::{Decode, Encode, Reader};
+use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey, Signature};
 use tokio;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -299,7 +299,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         let mut identities = Vec::new();
 
         #[allow(clippy::indexing_slicing)] // static length
-        if let Some((&msg::IDENTITIES_ANSWER, mut r)) = self.buf.split_first() {
+        if let Some((&msg::IDENTITIES_ANSWER, r)) = self.buf.split_first() {
+            let mut r = Decoder::new(r)?;
             let n = u32::decode(&mut r)?;
             for _ in 0..n {
                 let key_blob = Bytes::decode(&mut r)?;
@@ -310,7 +311,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
                 // This avoids parsing the blob twice for regular keys.
                 key::check_cert_nesting(&key_blob)?;
                 let identity = if Self::is_certificate_blob(&key_blob) {
-                    match Certificate::decode(&mut key_blob.as_ref()) {
+                    match Certificate::decode(&mut Decoder::new(key_blob.as_ref())?) {
                         Ok(cert) => AgentIdentity::Certificate {
                             certificate: cert,
                             comment,
@@ -378,7 +379,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.read_response().await?;
 
         match self.buf.split_first() {
-            Some((&msg::SIGN_RESPONSE, mut r)) => {
+            Some((&msg::SIGN_RESPONSE, r)) => {
+                let mut r = Decoder::new(r)?;
                 self.write_signature(&mut r, hash, &mut data)?;
                 Ok(data)
             }
@@ -428,7 +430,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.read_response().await?;
 
         match self.buf.split_first() {
-            Some((&msg::SIGN_RESPONSE, mut r)) => {
+            Some((&msg::SIGN_RESPONSE, r)) => {
+                let mut r = Decoder::new(r)?;
                 self.write_signature(&mut r, hash, &mut data)?;
                 Ok(data)
             }
@@ -470,11 +473,12 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
 
     fn write_signature<R: Reader>(
         &self,
-        r: &mut R,
+        r: &mut Decoder<R>,
         hash: u32,
         data: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let mut resp = &Bytes::decode(r)?[..];
+        let resp = Bytes::decode(r)?;
+        let mut resp = Decoder::new(&resp[..])?;
         let t = String::decode(&mut resp)?;
         if (hash == 2 && t == "rsa-sha2-256") || (hash == 4 && t == "rsa-sha2-512") || hash == 0 {
             let sig = Bytes::decode(&mut resp)?;
@@ -537,8 +541,10 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.read_response().await?;
 
         match self.buf.split_first() {
-            Some((&msg::SIGN_RESPONSE, mut r)) => {
-                let mut resp = &Bytes::decode(&mut r)?[..];
+            Some((&msg::SIGN_RESPONSE, r)) => {
+                let mut r = Decoder::new(r)?;
+                let resp = Bytes::decode(&mut r)?;
+                let mut resp = Decoder::new(&resp[..])?;
                 let sig = Signature::decode(&mut resp)?;
                 Ok(sig)
             }
@@ -607,7 +613,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.read_response().await?;
 
         match self.buf.split_first() {
-            Some((&msg::SUCCESS, mut r)) => {
+            Some((&msg::SUCCESS, r)) => {
+                let mut r = Decoder::new(r)?;
                 ext.extend(&Bytes::decode(&mut r)?);
                 Ok(true)
             }

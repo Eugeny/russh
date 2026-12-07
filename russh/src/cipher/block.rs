@@ -14,10 +14,9 @@
 use std::convert::TryInto;
 use std::marker::PhantomData;
 
-use aes::cipher::{
-    InOutBuf, Iv, IvSizeUser, Key, KeyIvInit, KeySizeUser, StreamCipher, StreamCipherError,
-    StreamCipherSeek,
-};
+#[cfg(feature = "cipher-aes-ctr")]
+use aes::cipher::{InOutBuf, StreamCipherError, StreamCipherSeek};
+use aes::cipher::{Iv, IvSizeUser, Key, KeyIvInit, KeySizeUser, StreamCipher};
 #[allow(deprecated)]
 use rand_core::Rng;
 
@@ -35,6 +34,7 @@ fn new_cipher_from_slices<C: KeyIvInit>(k: &[u8], n: &[u8]) -> C {
 }
 
 /// Cloneable wrapper for `Ctr128BE<>`
+#[cfg(feature = "cipher-aes-ctr")]
 pub struct CtrWrapper<C>
 where
     C: KeyIvInit,
@@ -44,6 +44,7 @@ where
     pos: u64,
 }
 
+#[cfg(feature = "cipher-aes-ctr")]
 impl<C: KeyIvInit> Clone for CtrWrapper<C> {
     fn clone(&self) -> Self {
         Self {
@@ -54,14 +55,17 @@ impl<C: KeyIvInit> Clone for CtrWrapper<C> {
     }
 }
 
+#[cfg(feature = "cipher-aes-ctr")]
 impl<C: KeyIvInit> KeySizeUser for CtrWrapper<C> {
     type KeySize = <C as KeySizeUser>::KeySize;
 }
 
+#[cfg(feature = "cipher-aes-ctr")]
 impl<C: KeyIvInit> IvSizeUser for CtrWrapper<C> {
     type IvSize = <C as IvSizeUser>::IvSize;
 }
 
+#[cfg(feature = "cipher-aes-ctr")]
 impl<C: KeyIvInit> KeyIvInit for CtrWrapper<C> {
     fn new(key: &Key<Self>, iv: &Iv<Self>) -> Self {
         Self {
@@ -72,6 +76,7 @@ impl<C: KeyIvInit> KeyIvInit for CtrWrapper<C> {
     }
 }
 
+#[cfg(feature = "cipher-aes-ctr")]
 impl<C: KeyIvInit + StreamCipher + StreamCipherSeek> StreamCipher for CtrWrapper<C> {
     fn check_remaining(&self, _data_len: usize) -> Result<(), StreamCipherError> {
         Ok(())
@@ -296,18 +301,23 @@ impl<T: StreamCipher + Clone> PacketLengthProbe for T {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cipher-aes-ctr")]
     use aes::Aes128;
-    use aes::cipher::KeyIvInit;
-    use aes::cipher::StreamCipher;
+    #[cfg(feature = "cipher-aes-ctr")]
+    use aes::cipher::{KeyIvInit, StreamCipher};
     use aes::cipher::{IvSizeUser, KeySizeUser};
+    #[cfg(feature = "cipher-aes-ctr")]
     use ctr::Ctr128BE;
     use digest::typenum::U16;
     use tokio::io::AsyncWriteExt;
 
-    use super::{BlockStreamCipher, CtrWrapper, OpeningKey, PacketLengthProbe};
+    #[cfg(feature = "cipher-aes-ctr")]
+    use super::CtrWrapper;
+    use super::{BlockStreamCipher, OpeningKey, PacketLengthProbe};
     use crate::mac::MacAlgorithm;
     use crate::sshbuffer::SSHBuffer;
 
+    #[cfg(feature = "cipher-aes-ctr")]
     #[test]
     fn stream_cipher_probe_does_not_advance_cipher_state() {
         let plaintext = *b"0123456789ABCDEF";
@@ -399,6 +409,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cipher-aes-ctr")]
     fn fixture_bytes<const N: usize>(seed: u8) -> [u8; N] {
         let mut bytes = [0; N];
         for (i, byte) in bytes.iter_mut().enumerate() {

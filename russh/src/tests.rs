@@ -329,6 +329,65 @@ mod channels {
     }
 
     #[tokio::test]
+    async fn test_auth_banner_is_sent_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Client(Arc<AtomicUsize>);
+
+        impl client::Handler for Client {
+            type Error = crate::Error;
+
+            async fn check_server_key(
+                &mut self,
+                _server_public_key: &PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+
+            async fn auth_banner(
+                &mut self,
+                banner: &str,
+                _session: &mut client::Session,
+            ) -> Result<(), Self::Error> {
+                assert_eq!(banner, "hello");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct Server;
+
+        impl server::Handler for Server {
+            type Error = crate::Error;
+
+            async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
+                Ok(Some("hello".into()))
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                _: &str,
+                _: server::VerifiedPublicKey<'_>,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+        }
+
+        // test_session sends two auth requests: a public key probe and the
+        // signed request
+        let banners = Arc::new(AtomicUsize::new(0));
+        test_session(
+            Client(banners.clone()),
+            Server,
+            |c| async move { c },
+            |s| async move { s },
+        )
+        .await;
+        assert_eq!(banners.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn test_channel_streams() {
         #[derive(Debug)]
         struct Client {}
@@ -779,7 +838,9 @@ mod channels {
         )
         .await;
 
-        received.try_recv().expect("server never saw the pty request")
+        received
+            .try_recv()
+            .expect("server never saw the pty request")
     }
 }
 
@@ -940,9 +1001,7 @@ pub(crate) mod raw_no_crypto {
             Self::connect_without_kex_with_config(no_crypto_server_config()).await
         }
 
-        pub(crate) async fn connect_without_kex_with_config(
-            config: Arc<server::Config>,
-        ) -> Self {
+        pub(crate) async fn connect_without_kex_with_config(config: Arc<server::Config>) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let events = Arc::new(Mutex::new(Vec::new()));
@@ -1054,8 +1113,8 @@ pub(crate) mod raw_no_crypto {
         payload.extend_from_slice(&[0; 16]);
         encode_name_list(&mut payload, kex_names);
         encode_name_list(&mut payload, &["ssh-ed25519"]);
-        encode_name_list(&mut payload, &["aes256-ctr"]);
-        encode_name_list(&mut payload, &["aes256-ctr"]);
+        encode_name_list(&mut payload, &["chacha20-poly1305@openssh.com"]);
+        encode_name_list(&mut payload, &["chacha20-poly1305@openssh.com"]);
         encode_name_list(&mut payload, &["hmac-sha2-256"]);
         encode_name_list(&mut payload, &["hmac-sha2-256"]);
         encode_name_list(&mut payload, &["none"]);
@@ -1068,8 +1127,8 @@ pub(crate) mod raw_no_crypto {
     }
 
     async fn ignore_during_initial_kex(kex_names: &[&str]) -> ServerSignal {
-        let mut session = RawSession::connect_without_kex_with_config(strict_kex_server_config())
-            .await;
+        let mut session =
+            RawSession::connect_without_kex_with_config(strict_kex_server_config()).await;
         session
             .send_packet(&real_kexinit_payload(kex_names))
             .await
@@ -1737,7 +1796,10 @@ mod rekey_under_load {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            server::run_stream(config, socket, Echo).await.unwrap().await
+            server::run_stream(config, socket, Echo)
+                .await
+                .unwrap()
+                .await
         });
 
         let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
@@ -1796,6 +1858,47 @@ mod rekey_under_load {
         writer.await.unwrap();
 
         assert!(echoed == payload, "echoed data differs from what was sent");
+    }
+}
+
+mod attached_server_session {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::server;
+
+    struct NoAuth;
+
+    impl server::Handler for NoAuth {
+        type Error = crate::Error;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_session_future_closes_the_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = Arc::new(server::Config {
+            inactivity_timeout: None,
+            ..Default::default()
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let (_handle, session) = server::start_stream(config, socket, NoAuth).await.unwrap();
+        // The client never sends KEXINIT, so the session stays pending
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), session)
+                .await
+                .is_err()
+        );
+
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut rest));
+        read.await.expect("stream still open").unwrap();
     }
 }
 
