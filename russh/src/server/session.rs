@@ -1682,7 +1682,8 @@ mod tests {
 
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(&payload).unwrap();
-        let compressed = encoder.finish().unwrap();
+        encoder.flush().unwrap();
+        let compressed = encoder.get_ref().clone();
         assert!(compressed.len() < 256 * 1024);
         compressed
     }
