@@ -49,16 +49,16 @@ impl Session {
     ) -> Result<(), H::Error> {
         let rejection_wait_until =
             tokio::time::Instant::now() + self.common.config.auth_rejection_time;
-        let initial_none_rejection_wait_until = if self.common.auth_attempts == 0 {
+        // Only the request that opens the authentication has a deadline
+        // of its own.
+        let initial_none_rejection_wait_until = (self.common.auth_attempts == 0).then(|| {
             tokio::time::Instant::now()
                 + self
                     .common
                     .config
                     .auth_rejection_time_initial
                     .unwrap_or(self.common.config.auth_rejection_time)
-        } else {
-            rejection_wait_until
-        };
+        });
 
         if self.common.config.max_auth_attempts > 0
             // auth request messages
@@ -73,11 +73,8 @@ impl Session {
                     if a.rejection_count >= self.common.config.max_auth_attempts
             )
         {
-            self.common.disconnect(
-                Disconnect::NoMoreAuthMethodsAvailable,
-                "Too many authentication attempts",
-                "",
-            )?;
+            self.common
+                .disconnect(Disconnect::ProtocolError, TOO_MANY_FAILURES, "")?;
             return Ok(());
         }
 
@@ -98,6 +95,7 @@ impl Session {
                 if request == "ssh-userauth" {
                     let auth_request = server_accept_service(
                         self.common.config.as_ref().methods.clone(),
+                        self.common.config.max_auth_attempts,
                         &mut enc.write,
                     )?;
                     *accepted = true;
@@ -117,6 +115,11 @@ impl Session {
                 )
                 .await?;
                 self.common.auth_attempts += 1;
+                if exhausted(&enc.state) {
+                    self.common
+                        .disconnect(Disconnect::ProtocolError, TOO_MANY_FAILURES, "")?;
+                    return Ok(());
+                }
                 if let EncryptedState::InitCompression = enc.state {
                     if enc.client_compression.is_deferred() {
                         enc.client_compression.init_decompress(&mut enc.decompress);
@@ -136,6 +139,11 @@ impl Session {
                     &mut r,
                 )
                 .await?;
+                if exhausted(&enc.state) {
+                    self.common
+                        .disconnect(Disconnect::ProtocolError, TOO_MANY_FAILURES, "")?;
+                    return Ok(());
+                }
                 if resp {
                     enc.state = EncryptedState::InitCompression;
                     if enc.client_compression.is_deferred() {
@@ -184,38 +192,97 @@ mod tests {
         read_packet, timeout,
     };
 
+    fn password_request(password: &[u8]) -> Vec<u8> {
+        let mut auth = vec![MSG_USERAUTH_REQUEST];
+        encode_string(&mut auth, b"test");
+        encode_string(&mut auth, b"ssh-connection");
+        encode_string(&mut auth, b"password");
+        auth.push(0); // change = false
+        encode_string(&mut auth, password);
+        auth
+    }
+
+    fn none_request() -> Vec<u8> {
+        let mut auth = vec![MSG_USERAUTH_REQUEST];
+        encode_string(&mut auth, b"test");
+        encode_string(&mut auth, b"ssh-connection");
+        encode_string(&mut auth, b"none");
+        auth
+    }
+
+    /// Asserts that `reply` is the DISCONNECT OpenSSH's sshd sends once
+    /// `MaxAuthTries` is reached: reason 2 and its text.
+    fn assert_too_many_failures(reply: &[u8]) {
+        assert_eq!(reply.first(), Some(&crate::msg::DISCONNECT), "{reply:?}");
+        let reason = u32::from_be_bytes(reply[1..5].try_into().unwrap());
+        assert_eq!(reason, Disconnect::ProtocolError as u32);
+        let len = u32::from_be_bytes(reply[5..9].try_into().unwrap()) as usize;
+        assert_eq!(&reply[9..9 + len], TOO_MANY_FAILURES.as_bytes());
+    }
+
     #[tokio::test]
     async fn auth_attempts_capped_at_max() {
         let max = Config::default().max_auth_attempts;
-        let password_request = || {
-            let mut auth = vec![MSG_USERAUTH_REQUEST];
-            encode_string(&mut auth, b"test");
-            encode_string(&mut auth, b"ssh-connection");
-            encode_string(&mut auth, b"password");
-            auth.push(0); // change = false
-            encode_string(&mut auth, b"wrong");
-            auth
-        };
 
         let mut session = RawSession::connect().await;
         session.service_request().await.unwrap();
 
-        // Each rejected attempt gets a USERAUTH_FAILURE, up to the configured cap.
-        for _ in 0..max {
-            session.send_packet(&password_request()).await.unwrap();
+        // Each rejected attempt but the last gets a USERAUTH_FAILURE.
+        for _ in 1..max {
+            session.send_packet(&password_request(b"wrong")).await.unwrap();
             let reply = read_packet(&mut session.stream).await.unwrap();
             assert_eq!(reply.first(), Some(&MSG_USERAUTH_FAILURE));
         }
 
-        // The next attempt exceeds the cap: the server must refuse it with a
-        // DISCONNECT instead of answering with yet another failure.
-        session.send_packet(&password_request()).await.unwrap();
+        // The rejection that reaches the cap is answered with a DISCONNECT
+        // instead of a failure, as OpenSSH's sshd ends the connection at
+        // MaxAuthTries.
+        session.send_packet(&password_request(b"wrong")).await.unwrap();
         let reply = read_packet(&mut session.stream).await.unwrap();
-        assert_eq!(
-            reply.first(),
-            Some(&crate::msg::DISCONNECT),
-            "server kept accepting auth attempts past max_auth_attempts",
-        );
+        assert_too_many_failures(&reply);
+    }
+
+    #[tokio::test]
+    async fn an_initial_none_request_is_not_counted_as_a_failure() {
+        struct Refusing;
+
+        impl Handler for Refusing {
+            type Error = Error;
+        }
+
+        let mut session = test_auth_session();
+        session.common.config = Arc::new(Config {
+            auth_rejection_time: std::time::Duration::ZERO,
+            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
+            max_auth_attempts: 3,
+            ..Config::default()
+        });
+        session.common.encrypted.as_mut().unwrap().state =
+            EncryptedState::WaitingAuthRequest(AuthRequest::server(
+                MethodSet::server_supported(),
+                3,
+            ));
+
+        // The `none` request that opens the authentication asks for the
+        // methods; OpenSSH does not count it.
+        session
+            .process_packet(&mut Refusing, &none_request())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            session
+                .process_packet(&mut Refusing, &password_request(b"wrong"))
+                .await
+                .unwrap();
+        }
+        assert!(!session.common.disconnected);
+        // A later `none` request counts: here it reaches the cap, and the
+        // server disconnects instead of answering.
+        session
+            .process_packet(&mut Refusing, &none_request())
+            .await
+            .unwrap();
+        assert!(session.common.disconnected);
     }
 
     #[tokio::test]
@@ -941,6 +1008,7 @@ mod tests {
         Encrypted {
             state: EncryptedState::WaitingAuthRequest(AuthRequest::server(
                 MethodSet::server_supported(),
+                0,
             )),
             exchange: Some(Exchange::default()),
             kex: KEXES.get(&KEX_NONE).expect("none kex").make(),
@@ -963,8 +1031,18 @@ mod tests {
     }
 }
 
+/// The text OpenSSH's `sshd` disconnects with once a connection has failed
+/// `MaxAuthTries` times.
+const TOO_MANY_FAILURES: &str = "Too many authentication failures";
+
+/// Whether the last rejection reached `max_auth_attempts`.
+fn exhausted(state: &EncryptedState) -> bool {
+    matches!(state, EncryptedState::WaitingAuthRequest(a) if a.is_exhausted())
+}
+
 fn server_accept_service(
     methods: MethodSet,
+    max_rejections: usize,
     buffer: &mut Vec<u8>,
 ) -> Result<AuthRequest, crate::Error> {
     push_packet!(buffer, {
@@ -972,7 +1050,7 @@ fn server_accept_service(
         "ssh-userauth".encode(buffer)?;
     });
 
-    Ok(AuthRequest::server(methods))
+    Ok(AuthRequest::server(methods, max_rejections))
 }
 
 impl Encrypted {
@@ -980,7 +1058,7 @@ impl Encrypted {
     async fn server_read_auth_request<H: Handler + Send>(
         &mut self,
         mut until: Instant,
-        initial_auth_until: Instant,
+        initial_auth_until: Option<Instant>,
         handler: &mut H,
         original_packet: &[u8],
         r: &mut Decoder<&[u8]>,
@@ -1085,7 +1163,7 @@ impl Encrypted {
                     unreachable!()
                 };
 
-                until = initial_auth_until;
+                until = initial_auth_until.unwrap_or(until);
                 map_err!(ensure_end(r))?;
 
                 let auth = handler.auth_none(&user).await?;
@@ -1109,7 +1187,13 @@ impl Encrypted {
                     } else {
                         auth_request.methods.remove(MethodKind::None);
                     }
-                    reject_auth_request(until, &mut self.write, auth_request).await?;
+                    // As OpenSSH, a `none` request that opens the
+                    // authentication is a query of the methods, no failure.
+                    if initial_auth_until.is_some() {
+                        reject_auth_request_uncounted(until, &mut self.write, auth_request).await?;
+                    } else {
+                        reject_auth_request(until, &mut self.write, auth_request).await?;
+                    }
                 }
                 Ok(())
             } else if method == "keyboard-interactive" {
@@ -1414,17 +1498,41 @@ async fn reject_auth_request(
     write: &mut Vec<u8>,
     auth_request: &mut AuthRequest,
 ) -> Result<(), Error> {
+    reject(until, write, auth_request, true).await
+}
+
+/// Rejects a request that does not count toward `max_auth_attempts`.
+async fn reject_auth_request_uncounted(
+    until: Instant,
+    write: &mut Vec<u8>,
+    auth_request: &mut AuthRequest,
+) -> Result<(), Error> {
+    reject(until, write, auth_request, false).await
+}
+
+/// Sends `USERAUTH_FAILURE`, or nothing once this rejection reaches
+/// `max_auth_attempts`: the caller then disconnects, as OpenSSH's `sshd`
+/// ends the connection with the failure that reaches `MaxAuthTries`
+/// instead of answering it.
+async fn reject(
+    until: Instant,
+    write: &mut Vec<u8>,
+    auth_request: &mut AuthRequest,
+    counted: bool,
+) -> Result<(), Error> {
     debug!("rejecting {auth_request:?}");
-    push_packet!(write, {
-        write.push(msg::USERAUTH_FAILURE);
-        NameList::from(&auth_request.methods).encode(write)?;
-        write.push(auth_request.partial_success as u8);
-    });
     auth_request.current = None;
-    if !auth_request.partial_success {
+    if counted && !auth_request.partial_success {
         auth_request.rejection_count += 1;
     }
-    debug!("packet pushed");
+    if !auth_request.is_exhausted() {
+        push_packet!(write, {
+            write.push(msg::USERAUTH_FAILURE);
+            NameList::from(&auth_request.methods).encode(write)?;
+            write.push(auth_request.partial_success as u8);
+        });
+        debug!("packet pushed");
+    }
     tokio::time::sleep_until(until).await;
     Ok(())
 }
