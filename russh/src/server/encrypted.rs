@@ -398,6 +398,53 @@ mod tests {
         assert!(!session.common.disconnected);
     }
 
+    /// Distinct user names are distinct principals, also when they are not
+    /// UTF-8 and would read the same after a lossy conversion: a partial
+    /// success for one must not carry over to the other.
+    #[tokio::test]
+    async fn user_names_that_are_not_utf8_are_told_apart() {
+        struct FirstFactor;
+
+        impl Handler for FirstFactor {
+            type Error = Error;
+
+            async fn auth_password_bytes(
+                &mut self,
+                _user: &[u8],
+                _password: &[u8],
+            ) -> Result<Auth, Error> {
+                Ok(Auth::Reject {
+                    proceed_with_methods: Some(MethodSet::from(&[MethodKind::PublicKey][..])),
+                    partial_success: true,
+                })
+            }
+        }
+
+        // "r\u{FFFD}ot" is valid UTF-8 and the lossy reading of both others.
+        for other in [&b"r\xfcot"[..], "r\u{FFFD}ot".as_bytes()] {
+            let mut session = quick_auth_session();
+            session
+                .process_packet(&mut FirstFactor, &password_packet(b"r\xf6ot", b"x", None))
+                .await
+                .unwrap();
+            assert_eq!(
+                offered_methods(&session),
+                MethodSet::from(&[MethodKind::PublicKey][..])
+            );
+
+            let mut none = vec![MSG_USERAUTH_REQUEST];
+            encode_string(&mut none, other);
+            encode_string(&mut none, b"ssh-connection");
+            encode_string(&mut none, b"none");
+            session.process_packet(&mut FirstFactor, &none).await.unwrap();
+            // Another principal starts over with all methods.
+            assert!(
+                offered_methods(&session).contains(&MethodKind::Password),
+                "{other:?} took over the partial success of r\\xf6ot"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_password_change_fails_and_keeps_password_offered() {
         let mut session = quick_auth_session();
@@ -1229,7 +1276,7 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                if auth_request.bind_or_reset_principal(&user, &service_name) {
+                if auth_request.bind_or_reset_principal(&user_bytes, &service_name) {
                     auth_user.clear();
                 }
                 auth_request.partial_success = false;
