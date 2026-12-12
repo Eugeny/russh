@@ -270,6 +270,32 @@ pub trait Handler: Sized {
         async { Ok(Auth::reject()) }
     }
 
+    /// Check authentication using the "password" method, with the user name
+    /// and the password as the client sent them. RFC 4252 defines both as
+    /// UTF-8, but clients send other bytes too, which OpenSSH's sshd treats
+    /// as a failed login.
+    ///
+    /// The default passes both to [`Handler::auth_password`] if they are
+    /// UTF-8 and rejects the request otherwise.
+    ///
+    /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
+    /// except if this method takes more than that.
+    fn auth_password_bytes(
+        &mut self,
+        user: &[u8],
+        password: &[u8],
+    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send
+    where
+        Self: Send,
+    {
+        async move {
+            match (std::str::from_utf8(user), std::str::from_utf8(password)) {
+                (Ok(user), Ok(password)) => self.auth_password(user, password).await,
+                _ => Ok(Auth::reject()),
+            }
+        }
+    }
+
     /// Pre-authentication callback for public key authentication.
     /// This method is called when a client is:
     /// * probing public key authentication without a signature (yet) or
