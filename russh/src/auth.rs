@@ -365,6 +365,12 @@ pub struct AuthRequest {
     pub(crate) principal: Option<AuthPrincipal>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub rejection_count: usize,
+    /// Set when a rejection reached `max_auth_attempts`: the server then
+    /// disconnects instead of sending `USERAUTH_FAILURE`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) max_rejections: usize,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) exhausted: bool,
     pub(crate) banner_sent: bool,
 }
 
@@ -394,7 +400,7 @@ pub enum CurrentRequest {
 }
 
 impl AuthRequest {
-    pub(crate) fn server(methods: MethodSet) -> Self {
+    pub(crate) fn server(methods: MethodSet, max_rejections: usize) -> Self {
         Self {
             initial_methods: methods.clone(),
             methods,
@@ -402,6 +408,8 @@ impl AuthRequest {
             current: None,
             principal: None,
             rejection_count: 0,
+            max_rejections,
+            exhausted: false,
             banner_sent: false,
         }
     }
@@ -423,6 +431,8 @@ impl AuthRequest {
             current,
             principal: None,
             rejection_count: 0,
+            max_rejections: 0,
+            exhausted: false,
             banner_sent: false,
         }
     }

@@ -89,7 +89,11 @@ pub struct Config {
     pub event_buffer_size: usize,
     /// Lists of preferred algorithms.
     pub preferred: Preferred,
-    /// Maximal number of allowed authentication attempts.
+    /// Maximal number of failed authentication attempts, as OpenSSH's
+    /// `MaxAuthTries`: the failure that reaches it is not answered with
+    /// `SSH_MSG_USERAUTH_FAILURE`; the server disconnects with "Too many
+    /// authentication failures" instead. A `none` request that opens the
+    /// authentication is not counted. `0` disables the limit.
     pub max_auth_attempts: usize,
     /// Time after which the connection is garbage-collected.
     pub inactivity_timeout: Option<std::time::Duration>,
