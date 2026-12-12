@@ -102,7 +102,42 @@ impl Session {
                     )?;
                     *accepted = true;
                     enc.state = EncryptedState::WaitingAuthRequest(auth_request);
+                } else {
+                    self.common.disconnect(
+                        Disconnect::ProtocolError,
+                        &format!("bad service request {request}"),
+                        "",
+                    )?;
                 }
+                Ok(())
+            }
+            (EncryptedState::WaitingAuthRequest(_), Some((&msg::SERVICE_REQUEST, r))) => {
+                // As OpenSSH's sshd, which accepts `ssh-userauth` again until
+                // authentication succeeds; the authentication goes on.
+                let mut r = map_err!(Decoder::new(r))?;
+                let request = map_err!(String::decode(&mut r))?;
+                map_err!(ensure_end(&r))?;
+                if request == "ssh-userauth" {
+                    push_packet!(enc.write, {
+                        enc.write.push(msg::SERVICE_ACCEPT);
+                        map_err!(request.encode(&mut enc.write))?;
+                    });
+                } else {
+                    self.common.disconnect(
+                        Disconnect::ProtocolError,
+                        &format!("bad service request {request}"),
+                        "",
+                    )?;
+                }
+                Ok(())
+            }
+            // Ignored as before: a client may send it after the key exchange.
+            (EncryptedState::WaitingAuthServiceRequest { .. }, Some((&msg::EXT_INFO, _))) => Ok(()),
+            // The non-standard `none` key exchange ends before the client's
+            // NEWKEYS arrives; it is not an unknown message.
+            (_, Some((&msg::NEWKEYS, _)))
+                if crate::kex::KexAlgorithmImplementor::skip_exchange(&enc.kex) =>
+            {
                 Ok(())
             }
             (EncryptedState::WaitingAuthRequest(_), Some((&msg::USERAUTH_REQUEST, r))) => {
@@ -131,6 +166,7 @@ impl Session {
                     // is a protocol error once authentication has begun,
                     // and before that an unknown message.
                     if self.common.auth_attempts == 0 {
+                        self.common.unimplemented()?;
                         return Ok(());
                     }
                     return Err(Error::Inconsistent.into());
@@ -168,7 +204,11 @@ impl Session {
                 let mut r = map_err!(Decoder::new(r))?;
                 self.server_read_authenticated(handler, *msg, &mut r).await
             }
-            _ => Ok(()),
+            _ => {
+                debug!("unexpected message before authentication: {:?}", buf.first());
+                self.common.unimplemented()?;
+                Ok(())
+            }
         }
     }
 }
@@ -246,6 +286,21 @@ mod tests {
         while !rest.is_empty() {
             let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
             replies.push(rest[4..4 + len].to_vec());
+            rest = &rest[4 + len..];
+        }
+        replies
+    }
+
+    /// Takes the transport layer messages written straight to the packet
+    /// writer, past the connection layer buffer.
+    fn take_transport_replies(session: &mut Session) -> Vec<Vec<u8>> {
+        let out = std::mem::take(&mut session.common.packet_writer.buffer().buffer);
+        let mut replies = Vec::new();
+        let mut rest = &out[..];
+        while !rest.is_empty() {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let padding = rest[4] as usize;
+            replies.push(rest[5..4 + len - padding].to_vec());
             rest = &rest[4 + len..];
         }
         replies
@@ -346,7 +401,7 @@ mod tests {
 
     /// As OpenSSH's sshd, a `keyboard-interactive` response that answers no
     /// request ends the connection once authentication has begun; before,
-    /// it is an unknown message.
+    /// it is an unknown message, answered with `UNIMPLEMENTED`.
     #[tokio::test]
     async fn a_keyboard_interactive_response_that_answers_no_request_is_a_protocol_error() {
         struct Default;
@@ -357,8 +412,13 @@ mod tests {
 
         let response = [msg::USERAUTH_INFO_RESPONSE, 0, 0, 0, 0];
         let mut session = unpadded_auth_session();
+        session.common.received_seqn = 7;
         session.process_packet(&mut Default, &response).await.unwrap();
         assert!(take_replies(&mut session).is_empty());
+        assert_eq!(
+            take_transport_replies(&mut session),
+            [vec![msg::UNIMPLEMENTED, 0, 0, 0, 7]]
+        );
         assert_eq!(rejection_count(&session), 0);
 
         let mut none = vec![MSG_USERAUTH_REQUEST];
@@ -433,13 +493,16 @@ mod tests {
         ));
     }
 
-    /// Before the first request, a response is an unknown message: no
-    /// answer, and the connection goes on.
+    /// Before the first request, a response is an unknown message: it is
+    /// answered with `UNIMPLEMENTED`, and the connection goes on.
     #[tokio::test]
-    async fn a_keyboard_interactive_response_before_any_request_is_ignored() {
+    async fn a_keyboard_interactive_response_before_any_request_is_unimplemented() {
         let mut session = RawSession::connect().await;
         session.service_request().await.unwrap();
+        // KEXINIT, NEWKEYS and SERVICE_REQUEST took the sequence numbers
+        // 0 to 2.
         session.send_packet(&raw_info_response(0, &[])).await.unwrap();
+        assert_unimplemented(&mut session, 3, "response").await;
         let mut rest = vec![0];
         encode_string(&mut rest, b"wrong");
         session
@@ -518,6 +581,198 @@ mod tests {
                 .unwrap()
                 .contains(&"auth_keyboard_interactive_response")
         );
+    }
+
+    /// Reads the next packet and asserts it is `UNIMPLEMENTED` for `seqn`.
+    async fn assert_unimplemented(session: &mut RawSession, seqn: u32, what: &str) {
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_packet(&mut session.stream),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{what}: no answer"))
+        .unwrap();
+        let mut expected = vec![msg::UNIMPLEMENTED];
+        expected.extend_from_slice(&seqn.to_be_bytes());
+        assert_eq!(reply, expected, "{what}");
+    }
+
+    /// As OpenSSH's sshd, a message the server has no handler for in the
+    /// current phase is answered with `UNIMPLEMENTED` naming its sequence
+    /// number (RFC 4253, section 11.4), before and after authentication,
+    /// and the connection goes on.
+    #[tokio::test]
+    async fn an_unexpected_message_is_answered_with_unimplemented() {
+        let unknown = [150, b'x'];
+        let global_request = {
+            let mut packet = vec![msg::GLOBAL_REQUEST];
+            encode_string(&mut packet, b"probe@example.com");
+            packet.push(1);
+            packet
+        };
+        // KEXINIT and NEWKEYS took the sequence numbers 0 and 1.
+        let mut session = RawSession::connect().await;
+        session.send_packet(&unknown).await.unwrap();
+        assert_unimplemented(&mut session, 2, "unknown, before the service").await;
+        session.send_packet(&global_request).await.unwrap();
+        assert_unimplemented(&mut session, 3, "global request, before the service").await;
+
+        session.service_request().await.unwrap(); // 4
+        session.send_packet(&unknown).await.unwrap();
+        assert_unimplemented(&mut session, 5, "unknown, before authentication").await;
+        session
+            .send_packet(&[msg::USERAUTH_SUCCESS])
+            .await
+            .unwrap();
+        assert_unimplemented(&mut session, 6, "a server message").await;
+
+        // As in sshd, `ssh-userauth` may be requested again.
+        let mut service = vec![MSG_SERVICE_REQUEST];
+        encode_string(&mut service, b"ssh-userauth");
+        session.send_packet(&service).await.unwrap(); // 7
+        let accept = read_packet(&mut session.stream).await.unwrap();
+        assert_eq!(accept.first(), Some(&msg::SERVICE_ACCEPT));
+
+        session
+            .send_packet(&raw_auth_request(b"none", b""))
+            .await
+            .unwrap(); // 8, accepted by the test server
+        let success = read_packet(&mut session.stream).await.unwrap();
+        assert_eq!(success.first(), Some(&msg::USERAUTH_SUCCESS));
+
+        session.send_packet(&unknown).await.unwrap();
+        assert_unimplemented(&mut session, 9, "unknown, after authentication").await;
+        session
+            .send_packet(&raw_auth_request(b"none", b""))
+            .await
+            .unwrap();
+        assert_unimplemented(&mut session, 10, "userauth after authentication").await;
+        session.send_packet(&service).await.unwrap();
+        assert_unimplemented(&mut session, 11, "service after authentication").await;
+
+        assert!(matches!(
+            session.result().await,
+            crate::tests::raw_no_crypto::ServerSignal::Survived { .. }
+        ));
+    }
+
+    /// As OpenSSH's sshd, a request for another service than `ssh-userauth`
+    /// ends the connection with `DISCONNECT`, before and after the first
+    /// `SERVICE_ACCEPT`.
+    #[tokio::test]
+    async fn a_request_for_an_unknown_service_ends_the_connection() {
+        for accepted_first in [false, true] {
+            let mut session = RawSession::connect().await;
+            if accepted_first {
+                session.service_request().await.unwrap();
+            }
+            let mut service = vec![MSG_SERVICE_REQUEST];
+            encode_string(&mut service, b"no-such-service");
+            session.send_packet(&service).await.unwrap();
+
+            let disconnect = read_packet(&mut session.stream).await.unwrap();
+            let mut expected = vec![msg::DISCONNECT];
+            expected.extend_from_slice(&2u32.to_be_bytes()); // protocol error
+            encode_string(&mut expected, b"bad service request no-such-service");
+            encode_string(&mut expected, b"");
+            assert_eq!(disconnect, expected, "accepted first: {accepted_first}");
+            assert_closed_without_a_packet(&mut session, "after the disconnect").await;
+        }
+    }
+
+    /// As OpenSSH, whose dispatch table ends below it, message type 255 ends
+    /// the connection without a packet.
+    #[tokio::test]
+    async fn message_type_255_ends_the_connection() {
+        let mut session = RawSession::connect().await;
+        session.send_packet(&[255]).await.unwrap();
+        assert_closed_without_a_packet(&mut session, "type 255").await;
+    }
+
+    /// A NEWKEYS outside a key exchange is an unexpected message, except
+    /// after the non-standard `none` key exchange, which ends before the
+    /// client's NEWKEYS arrives.
+    #[tokio::test]
+    async fn newkeys_outside_a_key_exchange() {
+        struct Default;
+
+        impl Handler for Default {
+            type Error = Error;
+        }
+
+        let mut session = unpadded_auth_session();
+        session.process_packet(&mut Default, &[msg::NEWKEYS]).await.unwrap();
+        assert!(take_transport_replies(&mut session).is_empty());
+
+        session.common.encrypted.as_mut().unwrap().kex =
+            KEXES.get(&crate::kex::CURVE25519).unwrap().make();
+        session.common.received_seqn = 3;
+        session.process_packet(&mut Default, &[msg::NEWKEYS]).await.unwrap();
+        assert_eq!(
+            take_transport_replies(&mut session),
+            [vec![msg::UNIMPLEMENTED, 0, 0, 0, 3]]
+        );
+    }
+
+    /// While a rekey we started waits for the peer's KEXINIT, the messages
+    /// the peer sent before seeing ours are handled, but bounded in total,
+    /// transport messages included: a SERVICE_ACCEPT waits in the connection
+    /// layer buffer until NEWKEYS, so a peer that stalls the rekey must not
+    /// queue them without limit. UNIMPLEMENTED goes out at once, past that
+    /// buffer, with the sequence number of the message it answers.
+    #[tokio::test]
+    async fn what_the_peer_sends_during_our_rekey_is_bounded() {
+        struct Default;
+
+        impl Handler for Default {
+            type Error = Error;
+        }
+
+        const WINDOW_SIZE: u32 = 1024;
+        let mut session = unpadded_auth_session();
+        session.common.config = Arc::new(Config {
+            window_size: WINDOW_SIZE,
+            ..Config::default()
+        });
+        session.begin_rekey().unwrap();
+        let kexinit = take_transport_replies(&mut session);
+        assert_eq!(kexinit.len(), 1);
+        assert_eq!(kexinit[0].first(), Some(&msg::KEXINIT));
+
+        let mut service_request = vec![msg::SERVICE_REQUEST];
+        "ssh-userauth".encode(&mut service_request).unwrap();
+        let unknown = vec![9, b'x']; // an unassigned transport message
+        let (mut accepted, mut unimplemented, mut total) = (0, Vec::new(), 0);
+        let result = loop {
+            let seqn = accepted + unimplemented.len() as u32 + 10;
+            let payload = if seqn % 2 == 0 { &service_request } else { &unknown };
+            let mut pkt = IncomingSshPacket {
+                buffer: payload.clone(),
+                // `reply` expects it incremented after the read.
+                seqn: Wrapping(seqn + 1),
+            };
+            if let Err(e) = super::super::reply(&mut session, &mut Default, &mut pkt).await {
+                break e;
+            }
+            total += payload.len();
+            assert!(total <= 2 * WINDOW_SIZE as usize, "unbounded");
+            if seqn % 2 == 0 {
+                accepted += 1;
+            } else {
+                let mut expected = vec![msg::UNIMPLEMENTED];
+                expected.extend_from_slice(&seqn.to_be_bytes());
+                unimplemented.push(expected);
+            }
+        };
+        assert!(matches!(result, Error::Pending), "{result:?}");
+        assert!(total + service_request.len() > 2 * WINDOW_SIZE as usize);
+
+        // The SERVICE_ACCEPTs wait in the connection layer buffer ...
+        let held = take_replies(&mut session);
+        assert_eq!(held.len(), accepted as usize);
+        assert!(held.iter().all(|m| m.first() == Some(&msg::SERVICE_ACCEPT)));
+        // ... while each UNIMPLEMENTED was written at once.
+        assert_eq!(take_transport_replies(&mut session), unimplemented);
     }
 
     #[tokio::test]
@@ -1226,6 +1481,7 @@ mod tests {
                 strict_kex: false,
                 alive_timeouts: 0,
                 received_data: false,
+                received_seqn: 0,
                 remote_sshid: Vec::new(),
             },
             priority_receiver,
@@ -2456,6 +2712,7 @@ impl Session {
             }
             m => {
                 debug!("unknown message received: {m:?}");
+                self.common.unimplemented()?;
                 Ok(())
             }
         }

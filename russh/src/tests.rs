@@ -1216,6 +1216,63 @@ pub(crate) mod raw_no_crypto {
         ));
     }
 
+    /// ... and any other transport message (below 50) is answered with
+    /// UNIMPLEMENTED at once, as OpenSSH does during a key exchange: the
+    /// answer does not wait in the connection layer buffer for a NEWKEYS
+    /// that never comes, so a peer that keeps sending them cannot make that
+    /// buffer grow. A SERVICE_REQUEST, which RFC 4253 s7.1 forbids here, is
+    /// answered the same way.
+    #[tokio::test]
+    async fn transport_messages_after_peer_kexinit_during_rekey_are_answered_at_once() {
+        let mut session = stalled_rekey_session().await;
+        let mut service_request = vec![MSG_SERVICE_REQUEST];
+        encode_string(&mut service_request, b"ssh-userauth");
+        // KEXINIT, NEWKEYS, SERVICE_REQUEST, USERAUTH_REQUEST and the rekey's
+        // KEXINIT took the sequence numbers 0 to 4.
+        for seqn in 5u32..1005 {
+            let packet = if seqn % 2 == 0 {
+                &service_request[..]
+            } else {
+                &[9, b'x'][..] // unassigned
+            };
+            session.send_packet(packet).await.unwrap();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_packet(&mut session.stream),
+            )
+            .await
+            .expect("the answer waits for the rekey")
+            .unwrap();
+            let mut expected = vec![crate::msg::UNIMPLEMENTED];
+            expected.extend_from_slice(&seqn.to_be_bytes());
+            assert_eq!(reply, expected);
+        }
+        assert!(matches!(
+            session.result().await,
+            ServerSignal::Survived { .. }
+        ));
+    }
+
+    /// The initial strict key exchange stays strict: an unknown message is a
+    /// protocol error there, not answered with UNIMPLEMENTED.
+    #[tokio::test]
+    async fn unknown_message_during_initial_strict_kex_is_rejected() {
+        let mut session =
+            RawSession::connect_without_kex_with_config(strict_kex_server_config()).await;
+        session
+            .send_packet(&real_kexinit_payload(&[
+                "curve25519-sha256",
+                "kex-strict-c-v00@openssh.com",
+            ]))
+            .await
+            .unwrap();
+        session.send_packet(&[150, b'x']).await.unwrap();
+        assert!(matches!(
+            session.result().await,
+            ServerSignal::ProtocolError { .. }
+        ));
+    }
+
     fn no_crypto_server_config() -> Arc<server::Config> {
         let mut config = server::Config::default();
         config.inactivity_timeout = None;
@@ -1297,7 +1354,7 @@ pub(crate) mod raw_no_crypto {
         payload
     }
 
-    fn ssh_packet(payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn ssh_packet(payload: &[u8]) -> Vec<u8> {
         let mut padding_len = 8 - ((5 + payload.len()) % 8);
         if padding_len < 4 {
             padding_len += 8;
