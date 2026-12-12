@@ -126,6 +126,15 @@ impl Session {
                 Ok(())
             }
             (EncryptedState::WaitingAuthRequest(auth), Some((&msg::USERAUTH_INFO_RESPONSE, r))) => {
+                if !matches!(auth.current, Some(CurrentRequest::KeyboardInteractive { .. })) {
+                    // As OpenSSH's sshd: a response that answers no request
+                    // is a protocol error once authentication has begun,
+                    // and before that an unknown message.
+                    if self.common.auth_attempts == 0 {
+                        return Ok(());
+                    }
+                    return Err(Error::Inconsistent.into());
+                }
                 let mut r = map_err!(Decoder::new(r))?;
                 let resp = read_userauth_info_response(
                     rejection_wait_until,
@@ -216,6 +225,153 @@ mod tests {
             Some(&crate::msg::DISCONNECT),
             "server kept accepting auth attempts past max_auth_attempts",
         );
+    }
+
+    /// A session waiting for authentication requests that rejects at once.
+    fn unpadded_auth_session() -> Session {
+        let mut session = test_auth_session();
+        session.common.config = Arc::new(Config {
+            auth_rejection_time: std::time::Duration::ZERO,
+            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
+            ..Config::default()
+        });
+        session
+    }
+
+    /// Takes the messages the session has written so far.
+    fn take_replies(session: &mut Session) -> Vec<Vec<u8>> {
+        let write = std::mem::take(&mut session.common.encrypted.as_mut().unwrap().write);
+        let mut replies = Vec::new();
+        let mut rest = &write[..];
+        while !rest.is_empty() {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            replies.push(rest[4..4 + len].to_vec());
+            rest = &rest[4 + len..];
+        }
+        replies
+    }
+
+    fn rejection_count(session: &Session) -> usize {
+        let EncryptedState::WaitingAuthRequest(ref auth) =
+            session.common.encrypted.as_ref().unwrap().state
+        else {
+            panic!("not waiting for an authentication request");
+        };
+        auth.rejection_count
+    }
+
+    /// Counts the public keys offered to it and accepts them.
+    #[derive(Default)]
+    struct CountOffers {
+        offers: usize,
+    }
+
+    impl Handler for CountOffers {
+        type Error = Error;
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            _public_key: PublicKeyOffer<'_>,
+        ) -> Result<Auth, Self::Error> {
+            self.offers += 1;
+            Ok(Auth::Accept)
+        }
+    }
+
+    /// As OpenSSH's sshd, a `publickey` request whose algorithm russh does
+    /// not know, whose key it cannot decode, or whose key is of another type
+    /// than the request names is a failed attempt, and its key never reaches
+    /// the handler. It does not end the connection.
+    #[tokio::test]
+    async fn a_key_russh_cannot_use_is_a_failed_attempt() {
+        let private = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let key = private.public_key().clone();
+        let request = |is_real: u8, algorithm: &[u8], blob: &[u8]| {
+            let mut packet = vec![MSG_USERAUTH_REQUEST];
+            encode_string(&mut packet, b"alice");
+            encode_string(&mut packet, b"ssh-connection");
+            encode_string(&mut packet, b"publickey");
+            packet.push(is_real);
+            encode_string(&mut packet, algorithm);
+            encode_string(&mut packet, blob);
+            packet
+        };
+        let blob = key.to_bytes().unwrap();
+        let requests = [
+            request(0, b"no-such-algorithm", &blob),
+            request(0, b"x@example.com", &blob),
+            request(0, b"ssh-rsa", &blob),
+            request(0, b"ecdsa-sha2-nistp256", &blob),
+            request(0, b"ssh-ed25519-cert-v01@openssh.com", &blob),
+            request(0, b"ssh-\xffd25519", &blob),
+            request(0, b"ssh-ed25519", b"not a key"),
+            // Signed, but the signature is not read: the key already fails.
+            request(1, b"no-such-algorithm", &blob),
+        ];
+
+        let mut session = unpadded_auth_session();
+        let mut handler = CountOffers::default();
+        for (n, packet) in requests.iter().enumerate() {
+            session.process_packet(&mut handler, packet).await.unwrap();
+            let replies = take_replies(&mut session);
+            assert_eq!(replies.len(), 1, "request {n}");
+            assert_eq!(replies[0].first(), Some(&MSG_USERAUTH_FAILURE), "request {n}");
+            assert_eq!(rejection_count(&session), n + 1, "request {n}");
+        }
+        assert_eq!(handler.offers, 0);
+        assert!(!session.common.disconnected);
+
+        // A key of the type the request names still reaches the handler.
+        session
+            .process_packet(&mut handler, &publickey_probe_packet("alice", &key))
+            .await
+            .unwrap();
+        assert_eq!(handler.offers, 1);
+    }
+
+    #[cfg(feature = "key-rsa")]
+    #[tokio::test]
+    async fn an_rsa_key_may_be_named_by_its_signature_algorithm() {
+        let rsa = ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
+        let key = PrivateKey::from(rsa).public_key().clone();
+        let mut session = unpadded_auth_session();
+        let mut handler = CountOffers::default();
+        for name in ["ssh-rsa", "rsa-sha2-256", "rsa-sha2-512"] {
+            let probe = publickey_probe_packet_as("alice", &key, name);
+            session.process_packet(&mut handler, &probe).await.unwrap();
+        }
+        assert_eq!(handler.offers, 3);
+    }
+
+    /// As OpenSSH's sshd, a `keyboard-interactive` response that answers no
+    /// request ends the connection once authentication has begun; before,
+    /// it is an unknown message.
+    #[tokio::test]
+    async fn a_keyboard_interactive_response_that_answers_no_request_is_a_protocol_error() {
+        struct Default;
+
+        impl Handler for Default {
+            type Error = Error;
+        }
+
+        let response = [msg::USERAUTH_INFO_RESPONSE, 0, 0, 0, 0];
+        let mut session = unpadded_auth_session();
+        session.process_packet(&mut Default, &response).await.unwrap();
+        assert!(take_replies(&mut session).is_empty());
+        assert_eq!(rejection_count(&session), 0);
+
+        let mut none = vec![MSG_USERAUTH_REQUEST];
+        encode_string(&mut none, b"alice");
+        encode_string(&mut none, b"ssh-connection");
+        encode_string(&mut none, b"none");
+        session.process_packet(&mut Default, &none).await.unwrap();
+        take_replies(&mut session);
+        assert!(matches!(
+            session.process_packet(&mut Default, &response).await,
+            Err(Error::Inconsistent)
+        ));
+        assert!(take_replies(&mut session).is_empty());
     }
 
     #[tokio::test]
@@ -1175,9 +1331,11 @@ impl Encrypted {
 
         let is_real = map_err!(u8::decode(r))?;
 
-        let pubkey_algo = map_err!(String::decode(r))?;
+        let pubkey_algo = map_err!(Bytes::decode(r))?;
         let pubkey_key = map_err!(Bytes::decode(r))?;
-        let key_or_cert = PublicKeyOrCertificate::decode(&pubkey_algo, &pubkey_key);
+        // A name that is not UTF-8 names no algorithm: it fails below.
+        let pubkey_algo = String::from_utf8_lossy(&pubkey_algo).into_owned();
+        let key_or_cert = decode_offered_key(&pubkey_algo, &pubkey_key);
 
         // Parse the public key or certificate
         match key_or_cert {
@@ -1394,18 +1552,45 @@ impl Encrypted {
                     Ok(())
                 }
             }
-            Err(e) => match e {
-                ssh_key::Error::AlgorithmUnknown
-                | ssh_key::Error::AlgorithmUnsupported { .. }
-                | ssh_key::Error::CertificateValidation
-                | ssh_key::Error::Time => {
-                    debug!("public key error: {e}");
-                    reject_auth_request(until, &mut self.write, auth_request).await?;
-                    Ok(())
-                }
-                e => Err(crate::Error::from(e).into()),
-            },
+            Err(e) => {
+                // As OpenSSH's sshd, a key russh cannot use is a failed
+                // attempt, not a reason to drop the connection.
+                debug!("public key error: {e}");
+                reject_auth_request(until, &mut self.write, auth_request).await?;
+                Ok(())
+            }
         }
+    }
+}
+
+/// Decodes the key or certificate of a `publickey` request, which must be of
+/// the type the request names (RFC 4252, section 7), as OpenSSH's sshd
+/// requires. A name russh does not know fails, as does a key of an unknown
+/// algorithm: russh cannot verify its signatures.
+fn decode_offered_key(
+    pubkey_algo: &str,
+    pubkey_key: &[u8],
+) -> Result<PublicKeyOrCertificate, ssh_key::Error> {
+    let key_or_cert = PublicKeyOrCertificate::decode(pubkey_algo, pubkey_key)?;
+    let (named, actual) = match key_or_cert {
+        PublicKeyOrCertificate::PublicKey { ref key, .. } => {
+            (ssh_key::Algorithm::new(pubkey_algo)?, key.algorithm())
+        }
+        PublicKeyOrCertificate::Certificate(ref cert) => (
+            ssh_key::Algorithm::new_certificate_ext(pubkey_algo)?,
+            cert.algorithm(),
+        ),
+    };
+    let same_type = match (&named, &actual) {
+        // The name of an RSA key also names its signature hash.
+        (ssh_key::Algorithm::Rsa { .. }, ssh_key::Algorithm::Rsa { .. }) => true,
+        (ssh_key::Algorithm::Other(_), _) => false,
+        (named, actual) => named == actual,
+    };
+    if same_type {
+        Ok(key_or_cert)
+    } else {
+        Err(ssh_key::Error::AlgorithmUnknown)
     }
 }
 
@@ -1466,8 +1651,8 @@ async fn read_userauth_info_response<H: Handler + Send, R: Reader>(
             .map_err(H::Error::from)?;
         Ok(resp)
     } else {
-        reject_auth_request(until, write, auth_request).await?;
-        Ok(false)
+        // The caller only passes a response to a pending request.
+        Err(Error::Inconsistent.into())
     }
 }
 
