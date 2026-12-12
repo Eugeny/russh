@@ -1037,7 +1037,7 @@ const TOO_MANY_FAILURES: &str = "Too many authentication failures";
 
 /// Whether the last rejection reached `max_auth_attempts`.
 fn exhausted(state: &EncryptedState) -> bool {
-    matches!(state, EncryptedState::WaitingAuthRequest(a) if a.exhausted)
+    matches!(state, EncryptedState::WaitingAuthRequest(a) if a.is_exhausted())
 }
 
 fn server_accept_service(
@@ -1524,13 +1524,8 @@ async fn reject(
     auth_request.current = None;
     if counted && !auth_request.partial_success {
         auth_request.rejection_count += 1;
-        if auth_request.max_rejections > 0
-            && auth_request.rejection_count >= auth_request.max_rejections
-        {
-            auth_request.exhausted = true;
-        }
     }
-    if !auth_request.exhausted {
+    if !auth_request.is_exhausted() {
         push_packet!(write, {
             write.push(msg::USERAUTH_FAILURE);
             NameList::from(&auth_request.methods).encode(write)?;

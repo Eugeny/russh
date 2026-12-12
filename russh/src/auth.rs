@@ -365,12 +365,9 @@ pub struct AuthRequest {
     pub(crate) principal: Option<AuthPrincipal>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub rejection_count: usize,
-    /// Set when a rejection reached `max_auth_attempts`: the server then
-    /// disconnects instead of sending `USERAUTH_FAILURE`.
+    /// `max_auth_attempts` of the server, `0` for no limit.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) max_rejections: usize,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) exhausted: bool,
     pub(crate) banner_sent: bool,
 }
 
@@ -409,7 +406,6 @@ impl AuthRequest {
             principal: None,
             rejection_count: 0,
             max_rejections,
-            exhausted: false,
             banner_sent: false,
         }
     }
@@ -432,9 +428,15 @@ impl AuthRequest {
             principal: None,
             rejection_count: 0,
             max_rejections: 0,
-            exhausted: false,
             banner_sent: false,
         }
+    }
+
+    /// Whether the rejections reached `max_auth_attempts`: the server then
+    /// disconnects instead of sending `USERAUTH_FAILURE`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.max_rejections > 0 && self.rejection_count >= self.max_rejections
     }
 
     pub(crate) fn bind_or_reset_principal(&mut self, user: &str, service: &str) -> bool {
