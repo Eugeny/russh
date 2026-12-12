@@ -371,7 +371,9 @@ pub struct AuthRequest {
 #[doc(hidden)]
 #[derive(Debug)]
 pub(crate) struct AuthPrincipal {
-    user: String,
+    /// The user name as the client sent it: names that are not UTF-8 must
+    /// not be told apart by a lossy conversion.
+    user: Vec<u8>,
     service: String,
 }
 
@@ -427,12 +429,12 @@ impl AuthRequest {
         }
     }
 
-    pub(crate) fn bind_or_reset_principal(&mut self, user: &str, service: &str) -> bool {
+    pub(crate) fn bind_or_reset_principal(&mut self, user: &[u8], service: &str) -> bool {
         match &self.principal {
             Some(bound) if bound.user == user && bound.service == service => false,
             _ => {
                 self.principal = Some(AuthPrincipal {
-                    user: user.to_owned(),
+                    user: user.to_vec(),
                     service: service.to_owned(),
                 });
                 self.methods = self.initial_methods.clone();
