@@ -185,6 +185,10 @@ key-rsa = [
 # Danger: DSA algorithm is insecure.
 key-dsa = ["ssh-key/dsa"]
 hash-sha1 = ["dep:sha1", "dep:hmac"]
+# Off by default: OpenSSH's `umac-64@openssh.com`, `umac-128@openssh.com`
+# and their EtM variants (RFC 4418 over AES-128). Needs `cipher-aes-ctr` or
+# `cipher-aes-cbc` to be used, like the other MACs.
+mac-umac = ["dep:aes"]
 
 # Passphrase-encrypted OpenSSH/PKCS#8 keys and PuTTY PPK files.
 key-encryption = [

@@ -52,3 +52,41 @@ pub fn bench(c: &mut Criterion) {
         group.finish();
     }
 }
+
+/// Tags 32 KiB packets, the size OpenSSH fills a channel packet to, and
+/// small ones with each MAC.
+pub fn bench_macs(c: &mut Criterion) {
+    const BENCHED_MACS: &[crate::mac::Name] = &[
+        crate::mac::HMAC_SHA256_ETM,
+        crate::mac::HMAC_SHA512_ETM,
+        #[cfg(feature = "mac-umac")]
+        crate::mac::UMAC_64_ETM,
+        #[cfg(feature = "mac-umac")]
+        crate::mac::UMAC_128_ETM,
+    ];
+
+    let mut rng = rand::rng();
+    for &name in BENCHED_MACS {
+        let algorithm = crate::mac::MACS.get(&name).unwrap();
+        let mut key = vec![0; algorithm.key_len()];
+        rng.try_fill_bytes(&mut key).unwrap();
+        let mac = algorithm.make_mac(&key);
+        let mut tag = vec![0; mac.mac_len()];
+
+        let mut group = c.benchmark_group(format!("MAC: {}", name.as_ref()));
+        for size in [64usize, 1024, 32768] {
+            let mut packet = vec![0u8; size];
+            rng.try_fill_bytes(&mut packet).unwrap();
+            group.throughput(Throughput::Bytes(size as u64));
+            group.bench_function(format!("Packet size: {size}"), |b| {
+                let mut sequence_number = 0u32;
+                b.iter(|| {
+                    sequence_number = sequence_number.wrapping_add(1);
+                    mac.compute(sequence_number, hint::black_box(&packet), &mut tag);
+                    hint::black_box(&tag);
+                });
+            });
+        }
+        group.finish();
+    }
+}
