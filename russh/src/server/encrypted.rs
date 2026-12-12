@@ -374,6 +374,152 @@ mod tests {
         assert!(take_replies(&mut session).is_empty());
     }
 
+    const MSG_USERAUTH_INFO_REQUEST: u8 = 60;
+
+    fn raw_auth_request(method: &[u8], rest: &[u8]) -> Vec<u8> {
+        let mut packet = vec![MSG_USERAUTH_REQUEST];
+        encode_string(&mut packet, b"test");
+        encode_string(&mut packet, b"ssh-connection");
+        encode_string(&mut packet, method);
+        packet.extend_from_slice(rest);
+        packet
+    }
+
+    /// A `USERAUTH_INFO_RESPONSE` with the given responses.
+    fn raw_info_response(count: u32, responses: &[&[u8]]) -> Vec<u8> {
+        let mut packet = vec![msg::USERAUTH_INFO_RESPONSE];
+        packet.extend_from_slice(&count.to_be_bytes());
+        for response in responses {
+            encode_string(&mut packet, response);
+        }
+        packet
+    }
+
+    /// Asserts that the server closes the connection without sending any
+    /// packet, as OpenSSH's sshd does for these protocol errors.
+    async fn assert_closed_without_a_packet(session: &mut RawSession, what: &str) {
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_packet(&mut session.stream),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the connection stayed open"));
+        match next {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof, "{what}"),
+            Ok(packet) => panic!("{what}: the server sent {packet:?}"),
+        }
+    }
+
+    /// The client sees the connection close, with no `USERAUTH_FAILURE` and
+    /// no `DISCONNECT` before it.
+    #[tokio::test]
+    async fn a_stray_keyboard_interactive_response_closes_the_connection() {
+        let mut session = RawSession::connect().await;
+        session.service_request().await.unwrap();
+        let password = {
+            let mut rest = vec![0];
+            encode_string(&mut rest, b"wrong");
+            raw_auth_request(b"password", &rest)
+        };
+        session.send_packet(&password).await.unwrap();
+        let failure = read_packet(&mut session.stream).await.unwrap();
+        assert_eq!(failure.first(), Some(&MSG_USERAUTH_FAILURE));
+
+        session.send_packet(&raw_info_response(0, &[])).await.unwrap();
+        assert_closed_without_a_packet(&mut session, "stray response").await;
+        assert!(matches!(
+            session.result().await,
+            crate::tests::raw_no_crypto::ServerSignal::ProtocolError { .. }
+        ));
+    }
+
+    /// Before the first request, a response is an unknown message: no
+    /// answer, and the connection goes on.
+    #[tokio::test]
+    async fn a_keyboard_interactive_response_before_any_request_is_ignored() {
+        let mut session = RawSession::connect().await;
+        session.service_request().await.unwrap();
+        session.send_packet(&raw_info_response(0, &[])).await.unwrap();
+        let mut rest = vec![0];
+        encode_string(&mut rest, b"wrong");
+        session
+            .send_packet(&raw_auth_request(b"password", &rest))
+            .await
+            .unwrap();
+        // The next packet answers the password request.
+        let failure = read_packet(&mut session.stream).await.unwrap();
+        assert_eq!(failure.first(), Some(&MSG_USERAUTH_FAILURE));
+    }
+
+    /// As OpenSSH's sshd, a response must answer each prompt of the request
+    /// and be well-formed; otherwise the connection closes before the
+    /// handler sees the response.
+    #[tokio::test]
+    async fn a_keyboard_interactive_response_must_answer_each_prompt() {
+        let cases: [(&str, Vec<u8>); 6] = [
+            ("no response", raw_info_response(0, &[])),
+            ("a missing response", raw_info_response(1, &[])),
+            ("two responses", raw_info_response(2, &[b"a", b"b"])),
+            ("a huge count", raw_info_response(u32::MAX, &[b"a"])),
+            ("a truncated response", {
+                let mut packet = raw_info_response(1, &[]);
+                packet.extend_from_slice(&[0, 0, 0, 9, b'a']);
+                packet
+            }),
+            ("trailing data", {
+                let mut packet = raw_info_response(1, &[b"a"]);
+                packet.push(0);
+                packet
+            }),
+        ];
+        let mut keyboard_interactive = Vec::new();
+        encode_string(&mut keyboard_interactive, b""); // language tag
+        encode_string(&mut keyboard_interactive, b""); // submethods
+        let request = raw_auth_request(b"keyboard-interactive", &keyboard_interactive);
+
+        for (what, response) in cases {
+            let mut session = RawSession::connect().await;
+            session.service_request().await.unwrap();
+            session.send_packet(&request).await.unwrap();
+            let info_request = read_packet(&mut session.stream).await.unwrap();
+            assert_eq!(info_request.first(), Some(&MSG_USERAUTH_INFO_REQUEST));
+
+            session.send_packet(&response).await.unwrap();
+            assert_closed_without_a_packet(&mut session, what).await;
+            let signal = session.result().await;
+            assert!(
+                matches!(
+                    signal,
+                    crate::tests::raw_no_crypto::ServerSignal::ProtocolError { .. }
+                ),
+                "{what}"
+            );
+            assert!(
+                !signal.events().contains(&"auth_keyboard_interactive_response"),
+                "{what}"
+            );
+        }
+
+        // One response for the one prompt reaches the handler.
+        let mut session = RawSession::connect().await;
+        session.service_request().await.unwrap();
+        session.send_packet(&request).await.unwrap();
+        read_packet(&mut session.stream).await.unwrap();
+        session
+            .send_packet(&raw_info_response(1, &[b"a"]))
+            .await
+            .unwrap();
+        let failure = read_packet(&mut session.stream).await.unwrap();
+        assert_eq!(failure.first(), Some(&MSG_USERAUTH_FAILURE));
+        assert!(
+            session
+                .events
+                .lock()
+                .unwrap()
+                .contains(&"auth_keyboard_interactive_response")
+        );
+    }
+
     #[tokio::test]
     async fn publickey_probes_do_not_burn_auth_attempts() {
         struct Probe {
@@ -1283,6 +1429,7 @@ impl Encrypted {
                 debug!("{submethods:?}");
                 auth_request.current = Some(CurrentRequest::KeyboardInteractive {
                     submethods: submethods.to_string(),
+                    expected_responses: 0,
                 });
                 let auth = handler
                     .auth_keyboard_interactive(&user, &submethods, None)
@@ -1628,18 +1775,26 @@ async fn read_userauth_info_response<H: Handler + Send, R: Reader>(
     user: &str,
     r: &mut Decoder<R>,
 ) -> Result<bool, H::Error> {
-    if let Some(CurrentRequest::KeyboardInteractive { ref submethods }) = auth_request.current {
+    if let Some(CurrentRequest::KeyboardInteractive {
+        ref submethods,
+        expected_responses,
+    }) = auth_request.current
+    {
         let n = map_err!(u32::decode(r))?;
+        // As OpenSSH's sshd: the response must answer each prompt of the
+        // request, and a malformed response is a protocol error.
+        if usize::try_from(n).ok() != Some(expected_responses) {
+            debug!("{n} responses to {expected_responses} prompts");
+            return Err(Error::Inconsistent.into());
+        }
 
-        // Bound both allocation and iteration by remaining packet data to
-        // prevent a malicious client from causing a multi-GB allocation or
-        // billions of loop iterations with a crafted count.
-        // Each response needs at least 4 bytes (length prefix).
+        // Bound the allocation by the remaining packet data as well, should
+        // the handler have sent a huge number of prompts. Each response
+        // needs at least 4 bytes (length prefix).
         let max_responses = r.remaining_len().saturating_add(3) / 4;
-        let n = (n as usize).min(max_responses);
-        let mut responses = Vec::with_capacity(n);
-        for _ in 0..n {
-            responses.push(Bytes::decode(r).ok())
+        let mut responses = Vec::with_capacity(expected_responses.min(max_responses));
+        for _ in 0..expected_responses {
+            responses.push(Some(map_err!(Bytes::decode(r))?));
         }
         map_err!(ensure_end(r))?;
 
@@ -1695,6 +1850,13 @@ async fn reply_userauth_info_response(
                 }
                 Ok::<(), crate::Error>(())
             })?;
+            if let Some(CurrentRequest::KeyboardInteractive {
+                ref mut expected_responses,
+                ..
+            }) = auth_request.current
+            {
+                *expected_responses = prompts.len();
+            }
             Ok(false)
         }
         Auth::UnsupportedMethod => Err(Error::UnsupportedAuthMethod),
