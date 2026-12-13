@@ -22,6 +22,18 @@ impl ChannelRef {
     pub(crate) fn window_size(&self) -> &WindowSizeRef {
         &self.window_size
     }
+
+    pub(crate) async fn close(self) {
+        // Wake writers even if the receive queue is full.
+        self.window_size.close();
+        let _ = self.send(ChannelMsg::Close).await;
+    }
+}
+
+impl Drop for ChannelRef {
+    fn drop(&mut self) {
+        self.window_size.close();
+    }
 }
 
 impl std::ops::Deref for ChannelRef {

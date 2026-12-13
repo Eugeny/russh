@@ -1,55 +1,32 @@
 use std::convert::TryFrom;
-use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
-use std::ops::DerefMut;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use futures::FutureExt;
 use tokio::io::AsyncWrite;
+use tokio::sync::OwnedMutexGuard;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 
 use bytes::Bytes;
 
 use super::ChannelMsg;
 use crate::ChannelId;
+use crate::channels::WindowSizeRef;
 
 type BoxedThreadsafeFuture<T> = Pin<Box<dyn Sync + Send + std::future::Future<Output = T>>>;
 type OwnedPermitFuture<S> =
     BoxedThreadsafeFuture<Result<(OwnedPermit<S>, ChannelMsg, usize), SendError<()>>>;
-
-struct WatchNotification(Pin<Box<dyn Sync + Send + Future<Output = ()>>>);
-
-/// A single future that becomes ready once the window size
-/// changes to a positive value
-impl WatchNotification {
-    fn new(n: Arc<Notify>) -> Self {
-        Self(Box::pin(async move { n.notified().await }))
-    }
-}
-
-impl Future for WatchNotification {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = self.deref_mut().0.as_mut();
-        ready!(inner.poll(cx));
-        Poll::Ready(())
-    }
-}
 
 pub struct ChannelTx<S> {
     sender: mpsc::Sender<S>,
     send_fut: Option<OwnedPermitFuture<S>>,
     id: ChannelId,
     window_size_fut: Option<BoxedThreadsafeFuture<OwnedMutexGuard<u32>>>,
-    window_size: Arc<Mutex<u32>>,
-    notify: Arc<Notify>,
-    window_size_notication: WatchNotification,
+    window_size: WindowSizeRef,
+    window_size_notification: Option<BoxedThreadsafeFuture<()>>,
     max_packet_size: u32,
     ext: Option<u32>,
 }
@@ -61,8 +38,7 @@ where
     pub fn new(
         sender: mpsc::Sender<S>,
         id: ChannelId,
-        window_size: Arc<Mutex<u32>>,
-        window_size_notification: Arc<Notify>,
+        window_size: WindowSizeRef,
         max_packet_size: u32,
         ext: Option<u32>,
     ) -> Self {
@@ -70,8 +46,7 @@ where
             sender,
             send_fut: None,
             id,
-            notify: Arc::clone(&window_size_notification),
-            window_size_notication: WatchNotification::new(window_size_notification),
+            window_size_notification: None,
             window_size,
             window_size_fut: None,
             max_packet_size,
@@ -80,7 +55,7 @@ where
     }
 
     fn poll_writable(&mut self, cx: &mut Context<'_>, buf_len: usize) -> Poll<NonZeroUsize> {
-        let window_size = self.window_size.clone();
+        let window_size = self.window_size.value.clone();
         let window_size_fut = self
             .window_size_fut
             .get_or_insert_with(|| Box::pin(window_size.lock_owned()));
@@ -93,14 +68,17 @@ where
             Ok(w) => {
                 *window_size -= writable as u32;
                 if *window_size > 0 {
-                    self.notify.notify_one();
+                    self.window_size.notifier.notify_one();
                 }
                 Poll::Ready(w)
             }
             Err(_) => {
                 drop(window_size);
-                ready!(self.window_size_notication.poll_unpin(cx));
-                self.window_size_notication = WatchNotification::new(Arc::clone(&self.notify));
+                let notification = self
+                    .window_size_notification
+                    .get_or_insert_with(|| Box::pin(self.window_size.clone().wait_for_change()));
+                ready!(notification.poll_unpin(cx));
+                self.window_size_notification = None;
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
@@ -160,6 +138,10 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
+        if self.window_size.is_closed() {
+            self.window_size_fut = None;
+            return Poll::Ready(self.handle_write_result(Err(SendError(()))));
+        }
         if buf.is_empty() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -197,6 +179,6 @@ where
 impl<S> Drop for ChannelTx<S> {
     fn drop(&mut self) {
         // Allow other writers to make progress
-        self.notify.notify_one();
+        self.window_size.notifier.notify_one();
     }
 }

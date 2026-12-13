@@ -1,4 +1,6 @@
+use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -117,14 +119,15 @@ pub enum ChannelMsg {
 pub(crate) struct WindowSizeRef {
     value: Arc<Mutex<u32>>,
     notifier: Arc<Notify>,
+    closed: Arc<AtomicBool>,
 }
 
 impl WindowSizeRef {
     pub(crate) fn new(initial: u32) -> Self {
-        let notifier = Arc::new(Notify::new());
         Self {
             value: Arc::new(Mutex::new(initial)),
-            notifier,
+            notifier: Arc::new(Notify::new()),
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -135,8 +138,23 @@ impl WindowSizeRef {
         self.notifier.notify_one();
     }
 
-    pub(crate) fn subscribe(&self) -> Arc<Notify> {
-        Arc::clone(&self.notifier)
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    async fn wait_for_change(self) {
+        let notified = self.notifier.notified();
+        if !self.is_closed() {
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::Release) {
+            self.notifier.notify_waiters();
+            // Leave a permit for a writer about to wait.
+            self.notifier.notify_one();
+        }
     }
 }
 
@@ -354,11 +372,17 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         ext: Option<u32>,
         mut data: R,
     ) -> Result<(), Error> {
+        if self.window_size.is_closed() {
+            return Err(Error::SendError);
+        }
         let mut tx = self.make_writer_ext(ext);
-
-        tokio::io::copy(&mut data, &mut tx).await?;
-
-        Ok(())
+        match tokio::io::copy(&mut data, &mut tx).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::BrokenPipe && self.window_size.is_closed() => {
+                Err(Error::SendError)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn reserve_writable_chunk(&self, remaining: usize) -> Result<usize, Error> {
@@ -367,6 +391,10 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         }
         loop {
             let mut window_size = self.window_size.value.lock().await;
+            let notified = self.window_size.notifier.notified();
+            if self.window_size.is_closed() {
+                return Err(Error::SendError);
+            }
             let writable = (self.max_packet_size as usize)
                 .min(*window_size as usize)
                 .min(remaining);
@@ -377,7 +405,6 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
                 }
                 return Ok(writable);
             }
-            let notified = self.window_size.notifier.notified();
             drop(window_size);
             notified.await;
         }
@@ -386,6 +413,9 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
     async fn send_bytes(&self, ext: Option<u32>, data: Bytes) -> Result<(), Error> {
         if data.is_empty() {
             return Ok(());
+        }
+        if self.window_size.is_closed() {
+            return Err(Error::SendError);
         }
 
         let mut offset = 0;
@@ -436,8 +466,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         io::ChannelTx::new(
             self.sender.clone(),
             self.id,
-            self.window_size.value.clone(),
-            self.window_size.subscribe(),
+            self.window_size.clone(),
             self.max_packet_size,
             ext,
         )
@@ -665,8 +694,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
             io::ChannelTx::new(
                 self.write_half.sender.clone(),
                 self.write_half.id,
-                self.write_half.window_size.value.clone(),
-                self.write_half.window_size.subscribe(),
+                self.write_half.window_size.clone(),
                 self.write_half.max_packet_size,
                 None,
             ),

@@ -1386,6 +1386,7 @@ impl Session {
         self.receiver.close();
         self.priority_receiver.close();
         self.inbound_channel_receiver.close();
+        self.channels.clear();
         map_err!(stream_write.shutdown().await)?;
         match result {
             Ok(v) => {
