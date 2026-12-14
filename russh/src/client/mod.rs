@@ -1531,13 +1531,10 @@ impl Session {
                     };
 
                     // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() && !self.common.has_any_pending_data() {
-                        self.drain_priority_msgs()?;
-                        match self.receiver.try_recv() {
-                            Ok(next) => self.handle_msg(next)?,
-                            Err(_) => break
-                        }
-                    }
+                    while !self.kex.active()
+                        && !self.common.has_any_pending_data()
+                        && self.handle_next_app_msg(false)?
+                    {}
                 }
                 msg = self.priority_receiver.recv(), if !self.kex.active() => {
                     match msg {
@@ -1556,13 +1553,10 @@ impl Session {
                     }
 
                     // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() && !self.common.has_any_pending_data() {
-                        self.drain_priority_msgs()?;
-                        match self.inbound_channel_receiver.try_recv() {
-                            Ok(next) => self.handle_msg(next)?,
-                            Err(_) => break
-                        }
-                    }
+                    while !self.kex.active()
+                        && !self.common.has_any_pending_data()
+                        && self.handle_next_app_msg(true)?
+                    {}
                 }
             };
 
@@ -1645,6 +1639,24 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Handles the next message queued on `receiver`, or on
+    /// `inbound_channel_receiver` if `inbound`. Returns `false` if it is empty.
+    fn handle_next_app_msg(&mut self, inbound: bool) -> Result<bool, crate::Error> {
+        let next = if inbound {
+            self.inbound_channel_receiver.try_recv()
+        } else {
+            self.receiver.try_recv()
+        };
+        let Ok(msg) = next else {
+            return Ok(false);
+        };
+        // A channel may have been accepted after the last priority check; its
+        // open reply must go first or `msg` finds no channel and is dropped.
+        self.drain_priority_msgs()?;
+        self.handle_msg(msg)?;
+        Ok(true)
     }
 
     fn handle_msg(&mut self, msg: Msg) -> Result<(), crate::Error> {
@@ -2222,6 +2234,82 @@ mod tests {
         );
         session.pending_auth_requests = 1;
         (session, sender, reply_receiver)
+    }
+
+    async fn accepted_incoming_channel() -> (Session, Handle<TestHandler>, Channel<Msg>) {
+        struct Offer(Option<(Channel<Msg>, ChannelOpenHandle)>);
+        impl Handler for Offer {
+            type Error = Error;
+
+            async fn server_channel_open_session(
+                &mut self,
+                channel: Channel<Msg>,
+                reply: ChannelOpenHandle,
+                _: &mut Session,
+            ) -> Result<(), Error> {
+                self.0 = Some((channel, reply));
+                Ok(())
+            }
+        }
+
+        let (mut session, sender, receiver) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let handle = Handle {
+            sender,
+            receiver,
+            join: russh_util::runtime::spawn(async { Ok(()) }),
+            channel_buffer_size: session.common.config.channel_buffer_size,
+            agent_session_binding: None,
+        };
+        let mut offer = Offer(None);
+        let mut packet = vec![msg::CHANNEL_OPEN];
+        "session".encode(&mut packet).unwrap();
+        for field in [42u32, 64, 32] {
+            field.encode(&mut packet).unwrap();
+        }
+        session.process_packet(&mut offer, &packet).await.unwrap();
+        let (channel, reply) = offer.0.unwrap();
+
+        // Accept after the batch checked priority but before it takes the next message.
+        session.drain_priority_msgs().unwrap();
+        reply.accept().await;
+        (session, handle, channel)
+    }
+
+    #[tokio::test]
+    async fn batched_requests_follow_incoming_confirmation() {
+        let (mut session, _handle, channel) = accepted_incoming_channel().await;
+        for command in ["A", "B"] {
+            channel.exec(true, command).await.unwrap();
+            assert!(session.handle_next_app_msg(true).unwrap());
+        }
+
+        let written = &session.common.encrypted.as_ref().unwrap().write;
+        let mut wire = Decoder::new(written.as_slice()).unwrap();
+        let confirmation = Vec::<u8>::decode(&mut wire).unwrap();
+        assert_eq!(confirmation.first(), Some(&msg::CHANNEL_OPEN_CONFIRMATION));
+        for command in ["A", "B"] {
+            let packet = Vec::<u8>::decode(&mut wire).unwrap();
+            let mut request = Decoder::new(packet.as_slice()).unwrap();
+            assert_eq!(u8::decode(&mut request).unwrap(), msg::CHANNEL_REQUEST);
+            assert_eq!(u32::decode(&mut request).unwrap(), 42);
+            assert_eq!(String::decode(&mut request).unwrap(), "exec");
+            assert_eq!(u8::decode(&mut request).unwrap(), 1);
+            assert_eq!(String::decode(&mut request).unwrap(), command);
+        }
+        assert!(wire.is_finished());
+    }
+
+    #[tokio::test]
+    async fn batched_handle_data_follows_incoming_confirmation() {
+        let (mut session, handle, channel) = accepted_incoming_channel().await;
+        handle.data(channel.id(), "hello").await.unwrap();
+        assert!(session.handle_next_app_msg(false).unwrap());
+
+        crate::tests::assert_confirmation_then_data(
+            &session.common.encrypted.as_ref().unwrap().write,
+            &["hello"],
+        );
     }
 
     const HOSTKEYS_SESSION_ID: &[u8] = b"hostkeys-session-id";
