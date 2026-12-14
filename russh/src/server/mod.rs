@@ -1141,6 +1141,7 @@ where
         common,
         priority_receiver,
         receiver,
+        taken_app_msg: None,
         sender: handle.clone(),
         pending_reads: Vec::new(),
         pending_len: 0,
