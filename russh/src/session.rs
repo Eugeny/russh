@@ -61,6 +61,14 @@ pub(crate) struct Encrypted {
     pub extension_info_awaiters: HashMap<String, Vec<oneshot::Sender<()>>>,
 }
 
+/// A packet read during a key exchange whose processing waits until the
+/// exchange is done, with the sequence number it was received with.
+#[derive(Debug)]
+pub(crate) struct PendingPacket {
+    pub(crate) sequence_number: u32,
+    pub(crate) payload: Vec<u8>,
+}
+
 pub(crate) struct CommonSession<Config> {
     pub auth_user: String,
     pub remote_sshid: Vec<u8>,
@@ -78,6 +86,9 @@ pub(crate) struct CommonSession<Config> {
     pub strict_kex: bool,
     pub alive_timeouts: usize,
     pub received_data: bool,
+    /// The sequence number of the packet being processed, which
+    /// `SSH_MSG_UNIMPLEMENTED` names.
+    pub(crate) received_seqn: u32,
 }
 
 impl<C> Debug for CommonSession<C> {
@@ -95,6 +106,7 @@ impl<C> Debug for CommonSession<C> {
             .field("strict_kex", &self.strict_kex)
             .field("alive_timeouts", &self.alive_timeouts)
             .field("received_data", &self.received_data)
+            .field("received_seqn", &self.received_seqn)
             .finish()
     }
 }
@@ -220,6 +232,27 @@ impl<C> CommonSession<C> {
     }
 
     /// Send a disconnect message.
+    /// Answers the packet being processed with `SSH_MSG_UNIMPLEMENTED`
+    /// (RFC 4253, section 11.4), as OpenSSH answers a message it has no
+    /// handler for.
+    ///
+    /// The answer is a transport layer message: like the key exchange
+    /// messages, it is written to the packet writer at once, during a key
+    /// exchange too, as OpenSSH sends it. It never waits in `write`, the
+    /// connection layer buffer, which is held from KEXINIT to NEWKEYS.
+    pub(crate) fn unimplemented(&mut self) -> Result<(), crate::Error> {
+        let seqn = self.received_seqn;
+        debug!("unimplemented message, seqn {seqn}");
+        if self.encrypted.is_some() {
+            self.packet_writer.write_packet(|w| {
+                msg::UNIMPLEMENTED.encode(w)?;
+                seqn.encode(w)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn disconnect(
         &mut self,
         reason: Disconnect,

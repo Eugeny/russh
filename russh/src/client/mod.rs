@@ -93,7 +93,7 @@ pub struct Session {
     sender: UnboundedSender<Reply>,
     channels: HashMap<ChannelId, ChannelRef>,
     target_window_size: u32,
-    pending_reads: Vec<Vec<u8>>,
+    pending_reads: Vec<crate::session::PendingPacket>,
     pending_len: u32,
     priority_sender: UnboundedSender<Msg>,
     priority_receiver: UnboundedReceiver<Msg>,
@@ -1277,6 +1277,7 @@ where
             strict_kex: false,
             alive_timeouts: 0,
             received_data: false,
+            received_seqn: 0,
             remote_sshid: sshid.into(),
         },
         session_receiver,
@@ -1981,6 +1982,7 @@ async fn reply<H: Handler>(
             pkt.seqn.0,
             pkt.buffer.len()
         );
+        session.common.received_seqn = pkt.seqn.0.wrapping_sub(1); // incremented after read()
         let strict_kex = match session.kex {
             SessionKexState::InProgress(ref kex) => kex.strict_kex(),
             _ => session.common.strict_kex,
@@ -1992,6 +1994,11 @@ async fn reply<H: Handler>(
 
         if [msg::IGNORE, msg::UNIMPLEMENTED, msg::DEBUG].contains(message_type) {
             return Ok(());
+        }
+        // As OpenSSH, whose dispatch table ends below it, message type 255
+        // is a protocol error rather than an unknown message.
+        if *message_type == 255 {
+            return Err(crate::Error::Inconsistent.into());
         }
     }
 
@@ -2005,33 +2012,38 @@ async fn reply<H: Handler>(
     let is_kex_msg = pkt.buffer.first().cloned().map(is_kex_msg).unwrap_or(false);
 
     // RFC 4253 s7.1: after a KEXINIT, only transport (1-19) and kex (20-49)
-    // messages may flow until NEWKEYS. Non-transport messages (>= 50: auth and
-    // channel traffic) are the DoS vector -- their replies queue on an
-    // unbounded channel that is not drained until the rekey the peer may never
-    // finish completes.
+    // messages may flow until NEWKEYS. The connection layer buffer holds every
+    // reply from our KEXINIT until NEWKEYS, so a peer that stalls the rekey
+    // and floods could grow it without limit.
     //
     //   * Once the PEER's own KEXINIT has arrived, nothing of theirs is
-    //     legitimately still in flight, so such a message is a protocol
-    //     violation -- reject it.
+    //     legitimately still in flight. A non-transport message (>= 50: auth
+    //     and channel traffic) is a protocol violation -- reject it. Any other
+    //     message is answered with UNIMPLEMENTED, as OpenSSH does during a key
+    //     exchange: that answer is a transport message, written at once, so
+    //     nothing reaches the connection layer buffer. Only during the initial
+    //     strict key exchange is it a protocol error instead (checked above).
     //   * Before it arrives (we initiated the rekey; the peer may not have seen
     //     our KEXINIT yet) their in-flight messages are legal. Handle them as
-    //     usual, but bound the total so a peer that stalls the rekey and floods
-    //     cannot grow memory without limit. `pending_len` is reset when the
-    //     rekey completes (see `begin_rekey` and the kex-done path).
+    //     usual, but bound the total, transport messages included, so a peer
+    //     that stalls the rekey and floods cannot grow memory without limit.
+    //     `pending_len` is reset when the rekey completes (see `begin_rekey`
+    //     and the kex-done path).
     #[allow(clippy::collapsible_if)]
     if !is_kex_msg && session.common.encrypted.is_some() {
         if let (Some(&msg_type), SessionKexState::InProgress(kex)) =
             (pkt.buffer.first(), &session.kex)
         {
-            if msg_type >= msg::USERAUTH_REQUEST {
-                if kex.peer_kexinit_received() {
+            if kex.peer_kexinit_received() {
+                if msg_type >= msg::USERAUTH_REQUEST {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
-                    return Err(crate::Error::Pending.into());
-                }
+                session.common.unimplemented()?;
+                return Ok(());
+            }
+            session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
+            if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size) {
+                return Err(crate::Error::Pending.into());
             }
         }
     }
@@ -2079,7 +2091,8 @@ async fn reply<H: Handler>(
 
                         let mut pending = std::mem::take(&mut session.pending_reads);
                         for p in pending.drain(..) {
-                            session.process_packet(handler, &p).await?;
+                            session.common.received_seqn = p.sequence_number;
+                            session.process_packet(handler, &p.payload).await?;
                         }
                         session.pending_reads = pending;
                         session.pending_len = 0;
@@ -2214,6 +2227,7 @@ mod tests {
                 strict_kex: false,
                 alive_timeouts: 0,
                 received_data: false,
+                received_seqn: 0,
                 remote_sshid: b"SSH-2.0-test".to_vec(),
                 packet_writer: PacketWriter::clear(),
             },
@@ -2484,6 +2498,134 @@ mod tests {
         }
     }
 
+    /// Drives the client event loop with `packets` from the server and
+    /// returns the payloads it writes until it goes quiet, and its result if
+    /// it ended.
+    async fn event_loop_answers(
+        mut session: Session,
+        packets: &[&[u8]],
+    ) -> (Vec<Vec<u8>>, Option<Result<(), crate::Error>>) {
+        let (stream, mut peer) = tokio::io::duplex(1 << 16);
+        for packet in packets {
+            peer.write_all(&crate::tests::raw_no_crypto::ssh_packet(packet))
+                .await
+                .unwrap();
+        }
+        let (stream_read, mut stream_write) = SshRead::new(stream).split();
+        let mut handler = TestHandler;
+        let mut kex_done_signal = None;
+        let event_loop = session.run_inner(
+            stream_read,
+            &mut stream_write,
+            &mut handler,
+            &mut kex_done_signal,
+        );
+        tokio::pin!(event_loop);
+        let mut opening_key = cipher::clear::Key;
+        let mut written = Vec::new();
+        let mut ended = None;
+        loop {
+            let mut buffer = SSHBuffer::new();
+            let read = tokio::time::timeout(
+                Duration::from_millis(300),
+                cipher::read(&mut peer, &mut buffer, &mut opening_key),
+            );
+            let read = if ended.is_some() {
+                // The event loop is done: take what it wrote before.
+                read.await
+            } else {
+                tokio::select! {
+                    r = &mut event_loop => {
+                        ended = Some(r.map(drop));
+                        continue;
+                    }
+                    r = read => r,
+                }
+            };
+            match read {
+                Ok(Ok(_)) => {
+                    // `read` has already removed the padding.
+                    written.push(buffer.buffer[5..].to_vec());
+                }
+                Ok(Err(_)) | Err(_) => return (written, ended),
+            }
+        }
+    }
+
+    /// As OpenSSH's client, a message the client has no handler for after
+    /// authentication is answered with `UNIMPLEMENTED` naming its sequence
+    /// number (RFC 4253, section 11.4), and the connection goes on.
+    #[tokio::test]
+    async fn an_unexpected_message_after_authentication_is_answered_with_unimplemented() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let packets: [&[u8]; 5] = [
+            &[msg::IGNORE, 0, 0, 0, 0],
+            &[150, b'x'],
+            &[msg::USERAUTH_FAILURE, 0, 0, 0, 0, 0],
+            &[msg::SERVICE_ACCEPT, 0, 0, 0, 0],
+            &[msg::USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK],
+        ];
+        let (written, ended) = event_loop_answers(session, &packets).await;
+        assert!(ended.is_none(), "{ended:?}");
+        let expected: Vec<Vec<u8>> = (1u32..=4)
+            .map(|seqn| {
+                let mut unimplemented = vec![msg::UNIMPLEMENTED];
+                unimplemented.extend_from_slice(&seqn.to_be_bytes());
+                unimplemented
+            })
+            .collect();
+        assert_eq!(written, expected);
+    }
+
+    /// While a rekey the client started waits for the server's KEXINIT,
+    /// UNIMPLEMENTED goes out at once, past the connection layer buffer
+    /// that is held until NEWKEYS, and what the server may send meanwhile
+    /// is bounded in total, transport messages included.
+    #[tokio::test]
+    async fn what_the_server_sends_during_our_rekey_is_answered_at_once_and_bounded() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        allow_rekey(&mut session, crate::Limits::default());
+        Arc::get_mut(&mut session.common.config).unwrap().window_size = 64;
+        session.initiate_rekey().unwrap();
+        // 2 * 64 bytes allow 64 two-byte messages; the 65th ends the session.
+        let unknown: &[u8] = &[9, b'x']; // an unassigned transport message
+        let packets = vec![unknown; 65];
+        let (written, ended) = event_loop_answers(session, &packets).await;
+        assert!(matches!(ended, Some(Err(crate::Error::Pending))), "{ended:?}");
+        assert_eq!(written.first().and_then(|m| m.first()), Some(&msg::KEXINIT));
+        let expected: Vec<Vec<u8>> = (0u32..64)
+            .map(|seqn| {
+                let mut unimplemented = vec![msg::UNIMPLEMENTED];
+                unimplemented.extend_from_slice(&seqn.to_be_bytes());
+                unimplemented
+            })
+            .collect();
+        assert_eq!(written[1..], expected[..]);
+    }
+
+    /// As OpenSSH's client, an unexpected message during authentication ends
+    /// the connection without a packet.
+    #[tokio::test]
+    async fn an_unexpected_message_during_authentication_ends_the_connection() {
+        let (session, _sender, _replies) = keyboard_interactive_session();
+        let (written, ended) = event_loop_answers(session, &[&[150, b'x']]).await;
+        assert!(written.is_empty(), "{written:?}");
+        assert!(matches!(ended, Some(Err(crate::Error::Inconsistent))), "{ended:?}");
+    }
+
+    /// As OpenSSH, whose dispatch table ends below it, message type 255 ends
+    /// the connection without a packet.
+    #[tokio::test]
+    async fn message_type_255_ends_the_connection() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let (written, ended) = event_loop_answers(session, &[&[255]]).await;
+        assert!(written.is_empty(), "{written:?}");
+        assert!(matches!(ended, Some(Err(crate::Error::Inconsistent))), "{ended:?}");
+    }
+
     #[tokio::test]
     async fn read_limit_starts_rekey_from_the_event_loop() {
         let (mut session, _sender, _replies) = keyboard_interactive_session();
@@ -2558,6 +2700,7 @@ mod tests {
                 strict_kex: false,
                 alive_timeouts: 0,
                 received_data: false,
+                received_seqn: 0,
                 remote_sshid: b"SSH-2.0-test".to_vec(),
                 packet_writer: PacketWriter::clear(),
             },

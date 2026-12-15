@@ -1125,6 +1125,7 @@ impl Session {
             }
             m => {
                 debug!("unknown message received: {m:?}");
+                self.common.unimplemented()?;
                 Ok(())
             }
         }
