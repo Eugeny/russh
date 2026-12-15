@@ -1761,7 +1761,7 @@ mod tests {
         );
         let enc = session.common.encrypted.as_mut().unwrap();
         enc.state =
-            EncryptedState::WaitingAuthRequest(AuthRequest::server(MethodSet::server_supported()));
+            EncryptedState::WaitingAuthRequest(AuthRequest::server(MethodSet::server_supported(), 0));
         enc.server_compression = Compression::ZlibOpenSSH;
 
         session

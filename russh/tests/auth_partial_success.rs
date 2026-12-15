@@ -87,7 +87,10 @@ async fn connect() -> client::Handle<AcceptServerKey> {
     server_config.auth_rejection_time_initial = Some(Duration::from_millis(1));
     // A partial success must not count as a failed attempt: every test below
     // that sends a second request after a partial success relies on this.
-    server_config.max_auth_attempts = 1;
+    // The failure that reaches the limit is answered with a disconnect, so
+    // with a limit of 2 a second request is answered with a failure only if
+    // the partial success before it was not counted.
+    server_config.max_auth_attempts = 2;
     server_config
         .keys
         .push(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap());
