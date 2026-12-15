@@ -46,6 +46,11 @@ pub struct HostConfig {
     pub user_known_hosts_file: Option<PathBuf>,
     /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#StrictHostKeyChecking
     pub strict_host_key_checking: Option<bool>,
+    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#ForwardAgent
+    ///
+    /// Only the boolean values (`yes`/`true` and `no`/`false`) are read. A value that names a
+    /// socket path or an environment variable is ignored, as if the directive were absent.
+    pub forward_agent: Option<bool>,
 }
 
 impl HostConfig {
@@ -68,7 +73,8 @@ impl HostConfig {
             proxy_jump,
             add_keys_to_agent,
             user_known_hosts_file,
-            strict_host_key_checking
+            strict_host_key_checking,
+            forward_agent
         );
 
         // Special-case IdentityFile param
@@ -308,6 +314,11 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
                     "no" => config.strict_host_key_checking = Some(false),
                     _ => config.strict_host_key_checking = Some(true),
                 },
+                "forwardagent" => match value.trim().to_lowercase().as_str() {
+                    "yes" | "true" => config.forward_agent = Some(true),
+                    "no" | "false" => config.forward_agent = Some(false),
+                    other => debug!("unsupported ForwardAgent value {other:?}"),
+                },
                 key => {
                     debug!("{key:?}");
                 }
@@ -470,6 +481,52 @@ mod tests {
         assert_eq!(None, config.host_config.add_keys_to_agent);
         assert_eq!(None, config.host_config.user_known_hosts_file);
         assert_eq!(None, config.host_config.strict_host_key_checking);
+        assert_eq!(None, config.host_config.forward_agent);
+    }
+
+    #[test]
+    fn forward_agent() {
+        const CONFIG: &str = r#"
+Host on.test_host
+    ForwardAgent yes
+Host off.test_host
+    ForwardAgent No
+Host true.test_host
+    ForwardAgent true
+Host false.test_host
+    ForwardAgent false
+Host path.test_host
+    ForwardAgent /run/user/1000/agent.sock
+Host env.test_host
+    ForwardAgent $SSH_AUTH_SOCK
+Host first.test_host
+    ForwardAgent no
+Host *
+    ForwardAgent yes
+"#;
+        let forward = |host: &str| {
+            parse(CONFIG, host)
+                .expect("parse")
+                .host_config
+                .forward_agent
+        };
+        assert_eq!(Some(true), forward("on.test_host"));
+        assert_eq!(Some(false), forward("off.test_host"));
+        assert_eq!(Some(true), forward("true.test_host"));
+        assert_eq!(Some(false), forward("false.test_host"));
+        // A socket path or variable is not a boolean, so the later `Host *` value applies.
+        assert_eq!(Some(true), forward("path.test_host"));
+        assert_eq!(Some(true), forward("env.test_host"));
+        // The first value found wins, as in OpenSSH.
+        assert_eq!(Some(false), forward("first.test_host"));
+        assert_eq!(Some(true), forward("other"));
+        assert_eq!(
+            None,
+            parse("Host a\n  User u\n", "a")
+                .expect("parse")
+                .host_config
+                .forward_agent
+        );
     }
 
     #[test]
