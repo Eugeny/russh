@@ -200,6 +200,8 @@ impl Handle {
     }
 
     /// Notifies the client that it can open TCP/IP forwarding channels for a port.
+    ///
+    /// Returns the allocated port for a port-0 request, zero for a fixed-port request, or `Err(())` on failure.
     pub async fn forward_tcpip(&self, address: String, port: u32) -> Result<u32, ()> {
         let (reply_send, reply_recv) = oneshot::channel();
         self.sender
@@ -1448,6 +1450,9 @@ impl Session {
     /// Requests that the client forward connections to the given host and port.
     /// See [RFC4254](https://tools.ietf.org/html/rfc4254#section-7). The client
     /// will open forwarded_tcpip channels for each connection.
+    ///
+    /// If `reply_channel` is not None, sets want_reply and returns the client's response via the channel,
+    /// [`Some<u32>`] for success (the allocated port for a port-0 request, zero for a fixed-port request), or [`None`] for failure
     pub fn tcpip_forward(
         &mut self,
         address: &str,
@@ -1458,7 +1463,10 @@ impl Session {
             let want_reply = reply_channel.is_some();
             if let Some(reply_channel) = reply_channel {
                 self.open_global_requests.push_back(
-                    crate::session::GlobalRequestResponse::TcpIpForward(reply_channel),
+                    crate::session::GlobalRequestResponse::TcpIpForward {
+                        return_channel: reply_channel,
+                        allocate_port: port == 0,
+                    },
                 );
             }
             push_packet!(enc.write, {

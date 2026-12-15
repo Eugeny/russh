@@ -673,6 +673,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcpip_forward_success_uses_the_requested_port_mode() {
+        let mut session = test_authenticated_session();
+        let mut handler = ChannelCallbackProbe::default();
+        let allocated_port = 12345u32;
+        let empty = vec![msg::REQUEST_SUCCESS];
+        let mut with_port = empty.clone();
+        allocated_port.encode(&mut with_port).unwrap();
+        let mut with_junk = empty.clone();
+        with_junk.push(0);
+
+        for (requested_port, packet, expected) in [
+            (23456, &with_port, Some(0)),
+            (0, &with_port, Some(allocated_port)),
+            (23456, &empty, Some(0)),
+            (23456, &with_junk, Some(0)),
+            (0, &empty, None),
+        ] {
+            let (return_channel, mut reply) = tokio::sync::oneshot::channel();
+            session
+                .tcpip_forward("127.0.0.1", requested_port, Some(return_channel))
+                .unwrap();
+            session.process_packet(&mut handler, packet).await.unwrap();
+            assert_eq!(reply.try_recv().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn channel_request_for_unconfirmed_server_open_does_not_call_handler() {
         let mut session = test_authenticated_session();
         let channel = insert_unconfirmed_server_open(&mut session);
@@ -2051,9 +2078,13 @@ impl Session {
                         map_err!(ensure_end(r))?;
                         let _ = return_channel.send(());
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
-                        let result = if r.is_finished() {
-                            // If a specific port was requested, the reply has no data
+                    Some(GlobalRequestResponse::TcpIpForward {
+                        return_channel,
+                        allocate_port,
+                    }) => {
+                        let result = if !allocate_port {
+                            // RFC 4254 §7.1 defines reply data only for allocation, so a fixed-port
+                            // success ignores any data in the reply (no ensure_end, like OpenSSH).
                             Some(0)
                         } else {
                             match u32::decode(r) {
@@ -2095,7 +2126,7 @@ impl Session {
                     Some(GlobalRequestResponse::Ping(return_channel)) => {
                         let _ = return_channel.send(());
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
+                    Some(GlobalRequestResponse::TcpIpForward { return_channel, .. }) => {
                         let _ = return_channel.send(None);
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
