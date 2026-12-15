@@ -841,6 +841,7 @@ impl Session {
             }
         }
         debug!("disconnected");
+        self.channels.clear();
         // Shutdown
         map_err!(stream_write.shutdown().await)?;
         loop {
