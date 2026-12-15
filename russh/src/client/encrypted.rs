@@ -889,6 +889,7 @@ impl Session {
                     sender_channel: id,
                     recipient_window_size: msg.recipient_window_size,
                     sender_window_size: self.common.config.window_size,
+                    receive_window_mode: Default::default(),
                     recipient_maximum_packet_size: msg.recipient_maximum_packet_size,
                     sender_maximum_packet_size: self.common.config.maximum_packet_size,
                     confirmed: true,

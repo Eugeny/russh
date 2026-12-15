@@ -21,6 +21,7 @@ use crate::{ChannelOpenFailure, map_err, msg};
 pub struct Session {
     pub(crate) common: CommonSession<Arc<Config>>,
     pub(crate) sender: Handle,
+    pub(crate) grant_receiver: Receiver<ReceiveWindowGrant>,
     pub(crate) priority_receiver: UnboundedReceiver<Msg>,
     pub(crate) receiver: Receiver<Msg>,
     pub(crate) target_window_size: u32,
@@ -106,16 +107,56 @@ pub use crate::PendingChannelOpen;
 /// `AdministrativelyProhibited` rejection to the client.
 pub type ChannelOpenHandle = crate::ChannelOpenHandleInner<Msg>;
 
+impl ChannelOpenHandle {
+    /// Accept with a manual receive window, which may start at zero. Data and extended data
+    /// share a payload-byte limit. Coalescing small packets limits per-message overhead.
+    /// Grant more credit with [`Session::adjust_receive_window`] or [`Handle::adjust_receive_window`].
+    /// Data beyond the window or after peer EOF disconnects the session with [`Disconnect::ProtocolError`].
+    pub async fn accept_with_manual_window(mut self, initial_bytes: u32) {
+        if let Some(pending) = &mut self.inner {
+            pending.window_size = initial_bytes;
+            pending.channel_params.sender_window_size = initial_bytes;
+            pending.channel_params.receive_window_mode =
+                ReceiveWindowMode::Manual { peer_eof: false };
+        }
+        self.accept().await;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ReceiveWindowGrant {
+    id: ChannelId,
+    bytes: u32,
+    reply: oneshot::Sender<Result<(), Error>>,
+}
+
 #[derive(Clone, Debug)]
 /// Handle to a session, used to send messages to a client outside of
 /// the request/response cycle.
 pub struct Handle {
+    pub(crate) grant_sender: Sender<ReceiveWindowGrant>,
     pub(crate) priority_sender: UnboundedSender<Msg>,
     pub(crate) sender: Sender<Msg>,
     pub(crate) channel_buffer_size: usize,
 }
 
 impl Handle {
+    /// Increase a manual receive window and wait for the session to apply the grant.
+    /// Awaiting this in a [`Handler`] callback deadlocks. Use [`Session::adjust_receive_window`] there.
+    ///
+    /// Batch grants (e.g. half a window) to amortize the oneshot and flush.
+    /// Keep reading while a grant waits on rekeying or socket writes. Retrying
+    /// a canceled grant after submission can credit the same bytes twice.
+    pub async fn adjust_receive_window(&self, id: ChannelId, bytes: u32) -> Result<(), Error> {
+        let (reply, result) = oneshot::channel();
+        // Grants bypass writes blocked on the peer's window.
+        self.grant_sender
+            .send(ReceiveWindowGrant { id, bytes, reply })
+            .await
+            .map_err(|_| Error::SendError)?;
+        result.await.map_err(|_| Error::SendError)?
+    }
+
     /// Send data to the session referenced by this handler.
     pub async fn data(
         &self,
@@ -492,6 +533,14 @@ impl Session {
         }
     }
 
+    // Register channels before processing work queued after accept().
+    fn dispatch_open_replies(&mut self) -> Result<(), Error> {
+        while let Ok(reply) = self.priority_receiver.try_recv() {
+            self.dispatch_msg(reply)?;
+        }
+        Ok(())
+    }
+
     /// Dispatch a single message received on the session's internal channel
     /// (sent via [`Handle`]). Shared by the `select!` receiver arm and the
     /// pre-`select!` backlog drain so the two can't drift apart.
@@ -780,6 +829,11 @@ impl Session {
                     debug!("timeout");
                     return Err(crate::Error::InactivityTimeout.into());
                 }
+                Some(grant) = self.grant_receiver.recv(), if !self.kex.active() => {
+                    self.dispatch_open_replies()?;
+                    let result = self.adjust_receive_window(grant.id, grant.bytes);
+                    let _ = grant.reply.send(result);
+                }
                 msg = self.priority_receiver.recv(), if !self.kex.active() => {
                     match msg {
                         Some(msg) => self.dispatch_msg(msg)?,
@@ -795,9 +849,7 @@ impl Session {
                     // priority queue, and dispatching that data first would
                     // silently drop it (the channel is only registered when
                     // its open reply is processed).
-                    while let Ok(reply) = self.priority_receiver.try_recv() {
-                        self.dispatch_msg(reply)?;
-                    }
+                    self.dispatch_open_replies()?;
                     match msg {
                         Some(msg) => self.dispatch_msg(msg)?,
                         None => {
@@ -840,6 +892,8 @@ impl Session {
                 sleep.as_mut().reset(tokio::time::Instant::now() + d);
             }
         }
+        // Wake grant callers before transport shutdown.
+        drop(self.grant_receiver);
         debug!("disconnected");
         // Shutdown
         map_err!(stream_write.shutdown().await)?;
@@ -883,6 +937,30 @@ impl Session {
                 .min(channel.sender_maximum_packet_size);
         }
         0
+    }
+
+    /// Add `bytes` to a [manual receive window](ChannelOpenHandle::accept_with_manual_window).
+    /// A zero grant or a grant after peer EOF is a no-op on an open manual channel.
+    /// The channel must be open ([`Error::WrongChannel`]). Automatic mode and overflow
+    /// return an I/O error of kind [`ErrorKind::InvalidInput`].
+    pub fn adjust_receive_window(&mut self, channel: ChannelId, bytes: u32) -> Result<(), Error> {
+        let enc = self.common.encrypted.as_mut().ok_or(Error::WrongChannel)?;
+        let channel = enc
+            .channels
+            .get_mut(&channel)
+            .filter(|channel| channel.confirmed && !channel.pending_close)
+            .ok_or(Error::WrongChannel)?;
+        match channel.receive_window_mode {
+            ReceiveWindowMode::Manual { peer_eof: false } => {
+                channel.send_window_adjust(&mut enc.write, bytes)
+            }
+            ReceiveWindowMode::Manual { peer_eof: true } => Ok(()),
+            ReceiveWindowMode::Automatic => Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "channel uses automatic receive window adjustment",
+            )
+            .into()),
+        }
     }
 
     pub fn window_size(&self, channel: &ChannelId) -> u32 {
@@ -1620,10 +1698,12 @@ mod tests {
 
     fn authenticated_session() -> Session {
         let config = Arc::new(crate::server::Config::default());
+        let (grant_sender, grant_receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
         let handle = Handle {
             priority_sender,
+            grant_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
         };
@@ -1666,6 +1746,7 @@ mod tests {
             },
             sender: handle,
             priority_receiver,
+            grant_receiver,
             receiver,
             target_window_size: config.window_size,
             pending_reads: Vec::new(),
