@@ -57,6 +57,10 @@ pub enum ChannelMsg {
         signal: Sig,
     },
     /// (client only)
+    Break {
+        length_ms: u32,
+    },
+    /// (client only)
     RequestSubsystem {
         want_reply: bool,
         name: String,
@@ -245,6 +249,12 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
     /// Signal a remote process.
     pub async fn signal(&self, signal: Sig) -> Result<(), Error> {
         self.send_msg(ChannelMsg::Signal { signal }).await
+    }
+
+    /// Send a break of `length_ms` milliseconds ([RFC 4335](https://tools.ietf.org/html/rfc4335)),
+    /// e.g. to a console server's serial port.
+    pub async fn send_break(&self, length_ms: u32) -> Result<(), Error> {
+        self.send_msg(ChannelMsg::Break { length_ms }).await
     }
 
     /// Request the start of a subsystem with the given name.
@@ -546,6 +556,12 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
     /// Signal a remote process.
     pub async fn signal(&self, signal: Sig) -> Result<(), Error> {
         self.write_half.signal(signal).await
+    }
+
+    /// Send a break of `length_ms` milliseconds ([RFC 4335](https://tools.ietf.org/html/rfc4335)),
+    /// e.g. to a console server's serial port.
+    pub async fn send_break(&self, length_ms: u32) -> Result<(), Error> {
+        self.write_half.send_break(length_ms).await
     }
 
     /// Request the start of a subsystem with the given name.
