@@ -42,6 +42,8 @@ pub(crate) struct Encrypted {
     pub exchange: Option<Exchange>,
     pub kex: KexAlgorithm,
     pub key: usize,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub host_key_algorithm: ssh_key::Algorithm,
     pub client_mac: mac::Name,
     pub server_mac: mac::Name,
     pub session_id: CryptoVec,
@@ -170,6 +172,7 @@ impl<C> CommonSession<C> {
             self.packet_writer
                 .set_cipher(newkeys.cipher.local_to_remote);
             self.strict_kex = self.strict_kex || newkeys.names.strict_kex();
+            enc.host_key_algorithm = newkeys.names.key;
 
             // Reset compression state
             enc.client_compression
@@ -184,6 +187,7 @@ impl<C> CommonSession<C> {
             exchange: Some(newkeys.exchange),
             kex: newkeys.kex,
             key: newkeys.key,
+            host_key_algorithm: newkeys.names.key,
             client_mac: newkeys.names.client_mac,
             server_mac: newkeys.names.server_mac,
             session_id: newkeys.session_id,
@@ -893,6 +897,7 @@ mod tests {
             exchange: Some(Exchange::default()),
             kex: KEXES.get(&NONE).unwrap().make(),
             key: 0,
+            host_key_algorithm: ssh_key::Algorithm::Ed25519,
             client_mac: mac::NONE,
             server_mac: mac::NONE,
             session_id: CryptoVec::new(),

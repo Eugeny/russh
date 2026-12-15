@@ -1244,6 +1244,7 @@ mod tests {
             exchange: Some(Exchange::default()),
             kex: KEXES.get(&NONE).unwrap().make(),
             key: 0,
+            host_key_algorithm: ssh_key::Algorithm::Ed25519,
             client_mac: crate::mac::NONE,
             server_mac: crate::mac::NONE,
             session_id: CryptoVec::from(&b"session-id"[..]),
