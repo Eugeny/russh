@@ -34,6 +34,8 @@ use self::crypto::CryptoMacAlgorithm;
 use self::crypto_etm::CryptoEtmMacAlgorithm;
 #[cfg(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))]
 use self::none::NoMacAlgorithm;
+#[cfg(all(feature = "mac-umac", any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc")))]
+use self::umac::UmacAlgorithm;
 
 #[cfg(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))]
 mod crypto;
@@ -41,6 +43,8 @@ mod crypto;
 mod crypto_etm;
 #[cfg(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))]
 mod none;
+#[cfg(all(feature = "mac-umac", any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc")))]
+mod umac;
 
 pub(crate) trait MacAlgorithm {
     fn key_len(&self) -> usize;
@@ -106,6 +110,18 @@ pub const HMAC_SHA1_ETM: Name = Name("hmac-sha1-etm@openssh.com");
 pub const HMAC_SHA256_ETM: Name = Name("hmac-sha2-256-etm@openssh.com");
 /// `hmac-sha2-512-etm@openssh.com`
 pub const HMAC_SHA512_ETM: Name = Name("hmac-sha2-512-etm@openssh.com");
+/// `umac-64@openssh.com`
+#[cfg(feature = "mac-umac")]
+pub const UMAC_64: Name = Name("umac-64@openssh.com");
+/// `umac-128@openssh.com`
+#[cfg(feature = "mac-umac")]
+pub const UMAC_128: Name = Name("umac-128@openssh.com");
+/// `umac-64-etm@openssh.com`
+#[cfg(feature = "mac-umac")]
+pub const UMAC_64_ETM: Name = Name("umac-64-etm@openssh.com");
+/// `umac-128-etm@openssh.com`
+#[cfg(feature = "mac-umac")]
+pub const UMAC_128_ETM: Name = Name("umac-128-etm@openssh.com");
 
 #[cfg(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))]
 pub(crate) static _NONE: NoMacAlgorithm = NoMacAlgorithm {};
@@ -141,6 +157,22 @@ pub(crate) static _HMAC_SHA512_ETM: CryptoEtmMacAlgorithm<Hmac<Sha512>, 64> =
     CryptoEtmMacAlgorithm(PhantomData);
 #[cfg(not(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc")))]
 pub(crate) static _HMAC_SHA512_ETM: KeyLenOnlyMac = KeyLenOnlyMac(64);
+#[cfg(all(feature = "mac-umac", any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc")))]
+pub(crate) static _UMAC_64: UmacAlgorithm<8, false> = UmacAlgorithm;
+#[cfg(all(feature = "mac-umac", not(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))))]
+pub(crate) static _UMAC_64: KeyLenOnlyMac = KeyLenOnlyMac(16);
+#[cfg(all(feature = "mac-umac", any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc")))]
+pub(crate) static _UMAC_128: UmacAlgorithm<16, false> = UmacAlgorithm;
+#[cfg(all(feature = "mac-umac", not(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))))]
+pub(crate) static _UMAC_128: KeyLenOnlyMac = KeyLenOnlyMac(16);
+#[cfg(all(feature = "mac-umac", any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc")))]
+pub(crate) static _UMAC_64_ETM: UmacAlgorithm<8, true> = UmacAlgorithm;
+#[cfg(all(feature = "mac-umac", not(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))))]
+pub(crate) static _UMAC_64_ETM: KeyLenOnlyMac = KeyLenOnlyMac(16);
+#[cfg(all(feature = "mac-umac", any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc")))]
+pub(crate) static _UMAC_128_ETM: UmacAlgorithm<16, true> = UmacAlgorithm;
+#[cfg(all(feature = "mac-umac", not(any(feature = "cipher-aes-ctr", feature = "cipher-aes-cbc"))))]
+pub(crate) static _UMAC_128_ETM: KeyLenOnlyMac = KeyLenOnlyMac(16);
 
 pub const ALL_MAC_ALGORITHMS: &[&Name] = &[
     &NONE,
@@ -152,6 +184,14 @@ pub const ALL_MAC_ALGORITHMS: &[&Name] = &[
     &HMAC_SHA1_ETM,
     &HMAC_SHA256_ETM,
     &HMAC_SHA512_ETM,
+    #[cfg(feature = "mac-umac")]
+    &UMAC_64,
+    #[cfg(feature = "mac-umac")]
+    &UMAC_128,
+    #[cfg(feature = "mac-umac")]
+    &UMAC_64_ETM,
+    #[cfg(feature = "mac-umac")]
+    &UMAC_128_ETM,
 ];
 
 pub(crate) static MACS: LazyLock<HashMap<&'static Name, &(dyn MacAlgorithm + Send + Sync)>> =
@@ -166,6 +206,14 @@ pub(crate) static MACS: LazyLock<HashMap<&'static Name, &(dyn MacAlgorithm + Sen
         h.insert(&HMAC_SHA1_ETM, &_HMAC_SHA1_ETM);
         h.insert(&HMAC_SHA256_ETM, &_HMAC_SHA256_ETM);
         h.insert(&HMAC_SHA512_ETM, &_HMAC_SHA512_ETM);
+        #[cfg(feature = "mac-umac")]
+        h.insert(&UMAC_64, &_UMAC_64);
+        #[cfg(feature = "mac-umac")]
+        h.insert(&UMAC_128, &_UMAC_128);
+        #[cfg(feature = "mac-umac")]
+        h.insert(&UMAC_64_ETM, &_UMAC_64_ETM);
+        #[cfg(feature = "mac-umac")]
+        h.insert(&UMAC_128_ETM, &_UMAC_128_ETM);
         assert_eq!(h.len(), ALL_MAC_ALGORITHMS.len());
         h
     });
