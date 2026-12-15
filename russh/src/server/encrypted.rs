@@ -218,6 +218,184 @@ mod tests {
         );
     }
 
+    /// A session waiting for authentication that rejects without delay.
+    fn quick_auth_session() -> Session {
+        let mut session = test_auth_session();
+        session.common.config = Arc::new(Config {
+            auth_rejection_time: std::time::Duration::ZERO,
+            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
+            ..Config::default()
+        });
+        session
+    }
+
+    fn password_packet(user: &[u8], password: &[u8], new_password: Option<&[u8]>) -> Vec<u8> {
+        let mut auth = vec![MSG_USERAUTH_REQUEST];
+        encode_string(&mut auth, user);
+        encode_string(&mut auth, b"ssh-connection");
+        encode_string(&mut auth, b"password");
+        auth.push(u8::from(new_password.is_some()));
+        encode_string(&mut auth, password);
+        if let Some(new_password) = new_password {
+            encode_string(&mut auth, new_password);
+        }
+        auth
+    }
+
+    fn offered_methods(session: &Session) -> MethodSet {
+        match &session.common.encrypted.as_ref().unwrap().state {
+            EncryptedState::WaitingAuthRequest(a) => a.methods.clone(),
+            _ => panic!("not waiting for authentication"),
+        }
+    }
+
+    /// Records what reaches the handler; rejects everything.
+    #[derive(Default)]
+    struct Recording {
+        passwords: Vec<(String, String)>,
+        password_bytes: Vec<(Vec<u8>, Vec<u8>)>,
+        raw: bool,
+    }
+
+    impl Handler for Recording {
+        type Error = Error;
+
+        async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Error> {
+            self.passwords.push((user.to_owned(), password.to_owned()));
+            Ok(Auth::reject())
+        }
+
+        async fn auth_password_bytes(
+            &mut self,
+            user: &[u8],
+            password: &[u8],
+        ) -> Result<Auth, Error> {
+            if self.raw {
+                self.password_bytes.push((user.to_vec(), password.to_vec()));
+                return Ok(Auth::reject());
+            }
+            match (std::str::from_utf8(user), std::str::from_utf8(password)) {
+                (Ok(user), Ok(password)) => self.auth_password(user, password).await,
+                _ => Ok(Auth::reject()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_user_name_or_password_that_is_not_utf8_reaches_the_handler_as_bytes() {
+        let mut session = quick_auth_session();
+        let mut handler = Recording {
+            raw: true,
+            ..Recording::default()
+        };
+        session
+            .process_packet(&mut handler, &password_packet(b"r\xf6ot", b"pa\xdf", None))
+            .await
+            .unwrap();
+        session
+            .process_packet(&mut handler, &password_packet(b"root", b"secret", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            handler.password_bytes,
+            [
+                (b"r\xf6ot".to_vec(), b"pa\xdf".to_vec()),
+                (b"root".to_vec(), b"secret".to_vec()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn by_default_only_utf8_reaches_auth_password_and_the_rest_fails() {
+        let mut session = quick_auth_session();
+        let mut handler = Recording::default();
+        // Not UTF-8: a failed attempt, not a dropped connection.
+        session
+            .process_packet(&mut handler, &password_packet(b"\xff", b"x", None))
+            .await
+            .unwrap();
+        session
+            .process_packet(&mut handler, &password_packet(b"root", b"\xff", None))
+            .await
+            .unwrap();
+        session
+            .process_packet(&mut handler, &password_packet(b"root", b"secret", None))
+            .await
+            .unwrap();
+        assert_eq!(handler.passwords, [("root".to_owned(), "secret".to_owned())]);
+        // Other methods refuse a user name that is not UTF-8 the same way.
+        let private = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let mut probe = publickey_probe_packet("x", private.public_key());
+        probe[5] = 0xff; // the user name "x"
+        session.process_packet(&mut handler, &probe).await.unwrap();
+        assert!(!session.common.disconnected);
+    }
+
+    /// Distinct user names are distinct principals, also when they are not
+    /// UTF-8 and would read the same after a lossy conversion: a partial
+    /// success for one must not carry over to the other.
+    #[tokio::test]
+    async fn user_names_that_are_not_utf8_are_told_apart() {
+        struct FirstFactor;
+
+        impl Handler for FirstFactor {
+            type Error = Error;
+
+            async fn auth_password_bytes(
+                &mut self,
+                _user: &[u8],
+                _password: &[u8],
+            ) -> Result<Auth, Error> {
+                Ok(Auth::Reject {
+                    proceed_with_methods: Some(MethodSet::from(&[MethodKind::PublicKey][..])),
+                    partial_success: true,
+                })
+            }
+        }
+
+        // "r\u{FFFD}ot" is valid UTF-8 and the lossy reading of both others.
+        for other in [&b"r\xfcot"[..], "r\u{FFFD}ot".as_bytes()] {
+            let mut session = quick_auth_session();
+            session
+                .process_packet(&mut FirstFactor, &password_packet(b"r\xf6ot", b"x", None))
+                .await
+                .unwrap();
+            assert_eq!(
+                offered_methods(&session),
+                MethodSet::from(&[MethodKind::PublicKey][..])
+            );
+
+            let mut none = vec![MSG_USERAUTH_REQUEST];
+            encode_string(&mut none, other);
+            encode_string(&mut none, b"ssh-connection");
+            encode_string(&mut none, b"none");
+            session.process_packet(&mut FirstFactor, &none).await.unwrap();
+            // Another principal starts over with all methods.
+            assert!(
+                offered_methods(&session).contains(&MethodKind::Password),
+                "{other:?} took over the partial success of r\\xf6ot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_change_fails_and_keeps_password_offered() {
+        let mut session = quick_auth_session();
+        let mut handler = Recording {
+            raw: true,
+            ..Recording::default()
+        };
+        session
+            .process_packet(
+                &mut handler,
+                &password_packet(b"root", b"old", Some(b"new")),
+            )
+            .await
+            .unwrap();
+        assert!(handler.password_bytes.is_empty());
+        assert!(offered_methods(&session).contains(&MethodKind::Password));
+    }
+
     #[tokio::test]
     async fn publickey_probes_do_not_burn_auth_attempts() {
         struct Probe {
@@ -987,7 +1165,12 @@ impl Encrypted {
         auth_user: &mut String,
     ) -> Result<(), H::Error> {
         // https://tools.ietf.org/html/rfc4252#section-5
-        let user = map_err!(String::decode(r))?;
+        // The user name is read as bytes: a client may send one that is not
+        // UTF-8, which is a failed attempt, not a reason to drop the
+        // connection. Only the "password" method passes it on as it came.
+        let user_bytes = map_err!(Bytes::decode(r))?;
+        let user_is_utf8 = str::from_utf8(&user_bytes).is_ok();
+        let user = String::from_utf8_lossy(&user_bytes).into_owned();
         let service_name = map_err!(String::decode(r))?;
         let method = map_err!(String::decode(r))?;
         debug!("name: {user:?} {service_name:?} {method:?}",);
@@ -1015,7 +1198,7 @@ impl Encrypted {
                 } else {
                     unreachable!()
                 };
-                if auth_request.bind_or_reset_principal(&user, &service_name) {
+                if auth_request.bind_or_reset_principal(&user_bytes, &service_name) {
                     auth_user.clear();
                 }
                 auth_request.partial_success = false;
@@ -1031,19 +1214,19 @@ impl Encrypted {
                 auth_user.clear();
                 auth_user.push_str(&user);
                 let change = map_err!(u8::decode(r))? != 0;
-                let password = map_err!(String::decode(r))?;
+                let password = map_err!(Bytes::decode(r))?;
                 if change {
-                    let _new_password = map_err!(String::decode(r))?;
+                    let _new_password = map_err!(Bytes::decode(r))?;
                 }
                 map_err!(ensure_end(r))?;
-                let auth = if change {
-                    Auth::Reject {
-                        proceed_with_methods: None,
-                        partial_success: false,
-                    }
-                } else {
-                    handler.auth_password(&user, &password).await?
-                };
+                if change {
+                    // A password change is not supported: the request fails
+                    // and, as in OpenSSH's sshd, "password" stays offered.
+                    auth_user.clear();
+                    reject_auth_request(until, &mut self.write, auth_request).await?;
+                    return Ok(());
+                }
+                let auth = handler.auth_password_bytes(&user_bytes, &password).await?;
                 if let Auth::Accept = auth {
                     server_auth_request_success(&mut self.write);
                     self.state = EncryptedState::InitCompression;
@@ -1066,6 +1249,20 @@ impl Encrypted {
                     }
                     reject_auth_request(until, &mut self.write, auth_request).await?;
                 }
+                Ok(())
+            } else if !user_is_utf8 {
+                // No other method takes a user name that is not UTF-8.
+                let auth_request = if let EncryptedState::WaitingAuthRequest(ref mut a) = self.state
+                {
+                    a
+                } else {
+                    unreachable!()
+                };
+                if method == "none" {
+                    until = initial_auth_until;
+                }
+                auth_user.clear();
+                reject_auth_request(until, &mut self.write, auth_request).await?;
                 Ok(())
             } else if method == "publickey" {
                 self.server_read_auth_request_pk(
