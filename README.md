@@ -23,11 +23,11 @@ tokio = { version = "1", features = ["full"] }
 
 Then have a look at the examples:
 
-- [simple client](russh/examples/client_exec_simple.rs)
-- [interactive PTY client](russh/examples/client_exec_interactive.rs)
-- [server](russh/examples/echoserver.rs)
-- [SFTP client](russh/examples/sftp_client.rs)
-- [SFTP server](russh/examples/sftp_server.rs)
+- [simple client](https://github.com/Eugeny/russh/blob/main/russh/examples/client_exec_simple.rs)
+- [interactive PTY client](https://github.com/Eugeny/russh/blob/main/russh/examples/client_exec_interactive.rs)
+- [server](https://github.com/Eugeny/russh/blob/main/russh/examples/echoserver.rs)
+- [SFTP client](https://github.com/Eugeny/russh/blob/main/russh/examples/sftp_client.rs)
+- [SFTP server](https://github.com/Eugeny/russh/blob/main/russh/examples/sftp_server.rs)
 
 API documentation is on [docs.rs](https://docs.rs/russh)
 
