@@ -225,6 +225,45 @@ pub fn sign_with_hash_alg(key: &PrivateKeyWithHashAlg, data: &[u8]) -> ssh_key::
     })
 }
 
+/// Appends an SSH userauth signature to `data` in its wire form:
+///
+/// ```text
+/// uint32  total_len
+/// string  algorithm
+/// string  inner_signature
+/// byte    flags       -- only for `sk-*` signatures (`sk_tail`)
+/// uint32  counter     -- only for `sk-*` signatures (`sk_tail`)
+/// ```
+///
+/// `total_len` covers everything that follows it. The flags and counter of
+/// an `sk-*` signature are written raw (not as a string), as in
+/// [PROTOCOL.u2f](https://cvsweb.openbsd.org/src/usr.bin/ssh/PROTOCOL.u2f).
+///
+/// This is the single encoder shared by the SSH agent client and the
+/// [`SkSigner`](crate::keys::sk::SkSigner).
+pub(crate) fn append_signature_blob(
+    data: &mut Vec<u8>,
+    algorithm: &str,
+    signature: &[u8],
+    sk_tail: Option<(u8, u32)>,
+) -> Result<(), ssh_encoding::Error> {
+    let sk_len = if sk_tail.is_some() { 5 } else { 0 };
+    let total_len = algorithm
+        .len()
+        .checked_add(signature.len())
+        .and_then(|l| l.checked_add(8 + sk_len))
+        .and_then(|l| u32::try_from(l).ok())
+        .ok_or(ssh_encoding::Error::Length)?;
+    total_len.encode(data)?;
+    algorithm.encode(data)?;
+    signature.encode(data)?;
+    if let Some((flags, counter)) = sk_tail {
+        flags.encode(data)?;
+        counter.encode(data)?;
+    }
+    Ok(())
+}
+
 mod algorithm {
     use ssh_key::{Algorithm, HashAlg};
 

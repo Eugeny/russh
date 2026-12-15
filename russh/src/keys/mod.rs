@@ -81,6 +81,8 @@ pub use ssh_key::{self, Algorithm, Certificate, EcdsaCurve, HashAlg, PrivateKey,
 /// OpenSSH agent protocol implementation
 pub mod agent;
 
+pub mod sk;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod known_hosts;
 
