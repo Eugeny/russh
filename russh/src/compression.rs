@@ -181,13 +181,50 @@ mod tests {
         let payload = vec![b'A'; MAXIMUM_DECOMPRESSED_PACKET_LEN];
         let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(&payload).unwrap();
-        let compressed = encoder.finish().unwrap();
+        encoder.flush().unwrap();
+        let compressed = encoder.get_ref().clone();
 
         let mut decompressor = Decompress::Zlib(flate2::Decompress::new(true));
         let mut output = Vec::new();
 
         let decompressed = decompressor.decompress(&compressed, &mut output).unwrap();
         assert_eq!(decompressed.len(), MAXIMUM_DECOMPRESSED_PACKET_LEN);
+    }
+
+    #[test]
+    fn stream_end_inside_a_packet_is_rejected() {
+        // SSH keeps one zlib stream per direction and ends each packet with a
+        // partial flush. A packet that ends the stream, with or without bytes
+        // after the end, must be an error rather than a truncated payload.
+        let message = b"\x5e\0\0\0\0\0\0\0\x05hello";
+        for trailing in [true, false] {
+            let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut decompressor = Decompress::None;
+            Compression::Zlib.init_decompress(&mut decompressor);
+            for _ in 0..2 {
+                let start = encoder.get_ref().len();
+                encoder.write_all(message).unwrap();
+                encoder.flush().unwrap();
+                let packet = encoder.get_ref()[start..].to_vec();
+                let mut output = Vec::new();
+                let decompressed = decompressor.decompress(&packet, &mut output).unwrap();
+                assert_eq!(decompressed, message);
+            }
+            let start = encoder.get_ref().len();
+            encoder.write_all(message).unwrap();
+            let mut packet = encoder.finish().unwrap()[start..].to_vec();
+            if trailing {
+                let mut more = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                more.write_all(b"WORLD!").unwrap();
+                packet.extend(more.finish().unwrap());
+            }
+            let mut output = Vec::new();
+            let result = decompressor.decompress(&packet, &mut output);
+            assert!(
+                matches!(result, Err(crate::Error::Inconsistent)),
+                "trailing {trailing}: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -398,7 +435,12 @@ impl Decompress {
                                 output.resize(next_len, 0);
                             }
                         }
-                        _ => break,
+                        // SSH keeps one zlib stream per direction for the
+                        // whole session (RFC 4253 section 6.2), so a stream
+                        // end inside a packet is invalid.
+                        flate2::Status::StreamEnd => {
+                            return Err(crate::Error::Inconsistent);
+                        }
                     }
                 }
                 let n_out_ = z.total_out() as usize - n_out;
