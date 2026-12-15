@@ -2422,6 +2422,30 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn global_request_without_reply_does_not_claim_the_next_reply() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        // The server answers neither of these (RFC 4254 section 4), so the
+        // next reply belongs to the forward request.
+        session.send_keepalive(false).unwrap();
+        session.no_more_sessions(false).unwrap();
+        let (reply_channel, mut reply) = oneshot::channel();
+        session
+            .tcpip_forward(Some(reply_channel), "127.0.0.1", 0)
+            .unwrap();
+
+        let mut packet = vec![msg::REQUEST_SUCCESS];
+        2222u32.encode(&mut packet).unwrap();
+        session
+            .process_packet(&mut TestHandler, &packet)
+            .await
+            .unwrap();
+
+        assert_eq!(reply.try_recv().unwrap(), Some(2222));
+        assert!(session.open_global_requests.is_empty());
+    }
+
     /// `keyboard_interactive_session` negotiates the `none` kex, which cannot
     /// be repeated; swap in one that can and install `limits`.
     fn allow_rekey(session: &mut Session, limits: crate::Limits) {
