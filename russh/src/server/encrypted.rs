@@ -928,6 +928,7 @@ mod tests {
             },
             priority_receiver,
             receiver,
+            taken_app_msg: None,
             sender: handle,
             pending_reads: Vec::new(),
             pending_len: 0,
