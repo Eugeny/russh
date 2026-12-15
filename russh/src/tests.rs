@@ -1442,6 +1442,26 @@ pub(crate) mod raw_no_crypto {
             })
         }
 
+        /// Asks for one response, then rejects it.
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<server::Response<'a>>,
+        ) -> Result<server::Auth, Self::Error> {
+            let Some(response) = response else {
+                self.record("auth_keyboard_interactive");
+                return Ok(server::Auth::Partial {
+                    name: "".into(),
+                    instructions: "".into(),
+                    prompts: vec![("Password: ".into(), false)].into(),
+                });
+            };
+            self.record("auth_keyboard_interactive_response");
+            assert_eq!(response.count(), 1);
+            Ok(server::Auth::reject())
+        }
+
         async fn channel_open_session(
             &mut self,
             _channel: Channel<server::Msg>,

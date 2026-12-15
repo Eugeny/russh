@@ -389,6 +389,10 @@ pub enum CurrentRequest {
     KeyboardInteractive {
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         submethods: String,
+        /// The number of prompts of the last `USERAUTH_INFO_REQUEST` the
+        /// server sent, which the client's response must answer.
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        expected_responses: usize,
     },
     GssapiWithMic,
 }
@@ -411,6 +415,7 @@ impl AuthRequest {
             Method::KeyboardInteractive { submethods } => {
                 Some(CurrentRequest::KeyboardInteractive {
                     submethods: submethods.to_string(),
+                    expected_responses: 0,
                 })
             }
             Method::GssapiWithMic { .. } => Some(CurrentRequest::GssapiWithMic),
