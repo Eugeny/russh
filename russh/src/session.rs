@@ -856,8 +856,11 @@ pub(crate) enum GlobalRequestResponse {
     Ping(oneshot::Sender<()>),
     /// request was for NoMoreSessions, disallow additional sessions
     NoMoreSessions,
-    /// request was for TcpIpForward, sends Some(port) for success or None for failure
-    TcpIpForward(oneshot::Sender<Option<u32>>),
+    /// request was for TcpIpForward, sends Some(port) for success (Some(0) for a fixed-port request) or None for failure
+    TcpIpForward {
+        return_channel: oneshot::Sender<Option<u32>>,
+        allocate_port: bool,
+    },
     /// request was for CancelTcpIpForward, sends true for success or false for failure
     CancelTcpIpForward(oneshot::Sender<bool>),
     /// request was for StreamLocalForward, sends true for success or false for failure

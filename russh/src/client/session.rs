@@ -307,7 +307,7 @@ impl Session {
     /// Requests a TCP/IP forwarding from the server
     ///
     /// If `reply_channel` is not None, sets want_reply and returns the server's response via the channel,
-    /// [`Some<u32>`] for a success message with port, or [`None`] for failure
+    /// [`Some<u32>`] for success (zero for a fixed-port request), or [`None`] for failure
     pub fn tcpip_forward(
         &mut self,
         reply_channel: Option<oneshot::Sender<Option<u32>>>,
@@ -318,7 +318,10 @@ impl Session {
             let want_reply = reply_channel.is_some();
             if let Some(reply_channel) = reply_channel {
                 self.open_global_requests.push_back(
-                    crate::session::GlobalRequestResponse::TcpIpForward(reply_channel),
+                    crate::session::GlobalRequestResponse::TcpIpForward {
+                        return_channel: reply_channel,
+                        allocate_port: port == 0,
+                    },
                 );
             }
             push_packet!(enc.write, {
