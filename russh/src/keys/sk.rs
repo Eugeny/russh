@@ -387,10 +387,9 @@ impl<D: SecurityKeyDevice> Signer for SkSigner<D> {
         let inner = match algorithm {
             Algorithm::SkEd25519 => {
                 if assertion.signature.len() != ED25519_SIGNATURE_LEN {
-                    return Err(SkError::InvalidSignature(
-                        "an Ed25519 signature must be 64 bytes",
-                    )
-                    .into());
+                    return Err(
+                        SkError::InvalidSignature("an Ed25519 signature must be 64 bytes").into(),
+                    );
                 }
                 assertion.signature
             }
@@ -418,19 +417,25 @@ impl<D: SecurityKeyDevice> Signer for SkSigner<D> {
 pub fn ecdsa_der_to_ssh_signature(der: &[u8]) -> Result<Vec<u8>, SkError> {
     let (body, rest) = read_der(der, 0x30)?;
     if !rest.is_empty() {
-        return Err(SkError::InvalidSignature("trailing bytes after the DER signature"));
+        return Err(SkError::InvalidSignature(
+            "trailing bytes after the DER signature",
+        ));
     }
     let (r, rest) = read_der(body, 0x02)?;
     let (s, rest) = read_der(rest, 0x02)?;
     if !rest.is_empty() {
-        return Err(SkError::InvalidSignature("trailing bytes in the DER signature"));
+        return Err(SkError::InvalidSignature(
+            "trailing bytes in the DER signature",
+        ));
     }
     // A DER INTEGER with the top bit set is negative.
     if [r, s]
         .iter()
         .any(|c| c.first().is_some_and(|b| b & 0x80 != 0))
     {
-        return Err(SkError::InvalidSignature("negative ECDSA signature component"));
+        return Err(SkError::InvalidSignature(
+            "negative ECDSA signature component",
+        ));
     }
     ecdsa_components_to_ssh_signature(r, s)
 }
@@ -490,7 +495,9 @@ fn push_mpint(out: &mut Vec<u8>, be: &[u8]) -> Result<(), SkError> {
     };
     let value = be.get(start..).unwrap_or_default();
     if value.len() > P256_COMPONENT_LEN {
-        return Err(SkError::InvalidSignature("ECDSA signature component too large"));
+        return Err(SkError::InvalidSignature(
+            "ECDSA signature component too large",
+        ));
     }
     let pad = value.first().is_some_and(|b| b & 0x80 != 0);
     // At most 33 bytes.
@@ -505,7 +512,7 @@ fn push_mpint(out: &mut Vec<u8>, be: &[u8]) -> Result<(), SkError> {
 #[cfg(test)]
 mod tests {
     use ssh_encoding::{Decode, Decoder};
-    use ssh_key::private::{SkEd25519, SkEcdsaSha2NistP256};
+    use ssh_key::private::{SkEcdsaSha2NistP256, SkEd25519};
     use ssh_key::public;
 
     use super::*;
@@ -534,8 +541,8 @@ mod tests {
         let out = ecdsa_der_to_ssh_signature(&[0x30, 6, 0x02, 1, 0x01, 0x02, 1, 0x7f]).unwrap();
         assert_eq!(out, [0, 0, 0, 1, 1, 0, 0, 0, 1, 0x7f]);
         // r = 0x0080 (DER pads, SSH too), s = 0x0001
-        let out =
-            ecdsa_der_to_ssh_signature(&[0x30, 8, 0x02, 2, 0x00, 0x80, 0x02, 2, 0x00, 0x01]).unwrap();
+        let out = ecdsa_der_to_ssh_signature(&[0x30, 8, 0x02, 2, 0x00, 0x80, 0x02, 2, 0x00, 0x01])
+            .unwrap();
         assert_eq!(out, [0, 0, 0, 2, 0, 0x80, 0, 0, 0, 1, 1]);
     }
 
@@ -572,7 +579,7 @@ mod tests {
         let bad: &[&[u8]] = &[
             &[],
             &[0x30],
-            &[0x30, 6, 0x02, 1, 0x01, 0x02, 1], // truncated
+            &[0x30, 6, 0x02, 1, 0x01, 0x02, 1],       // truncated
             &[0x31, 6, 0x02, 1, 0x01, 0x02, 1, 0x02], // wrong sequence tag
             &[0x30, 6, 0x03, 1, 0x01, 0x02, 1, 0x02], // wrong integer tag
             &[0x30, 7, 0x02, 1, 0x01, 0x02, 1, 0x02, 0], // trailing in sequence
@@ -580,7 +587,7 @@ mod tests {
             &[0x30, 6, 0x02, 1, 0x01, 0x02, 2, 0x02], // length past the end
             &[0x30, 0x81, 6, 0x02, 1, 0x01, 0x02, 1, 0x02], // non-minimal long form
             &[0x30, 0x82, 0, 6, 0x02, 1, 0x01, 0x02, 1, 0x02], // unsupported long form
-            &[0x30, 5, 0x02, 0, 0x02, 1, 0x02], // empty integer
+            &[0x30, 5, 0x02, 0, 0x02, 1, 0x02],       // empty integer
             &[0x30, 6, 0x02, 1, 0x00, 0x02, 1, 0x02], // zero r
             &[0x30, 6, 0x02, 1, 0x80, 0x02, 1, 0x02], // negative r
         ];
@@ -635,12 +642,17 @@ mod tests {
             unreachable!()
         };
         let public = public::SkEcdsaSha2NistP256::new(ec_point, "ssh:");
-        SkEcdsaSha2NistP256::new(public, flags, handle).unwrap().into()
+        SkEcdsaSha2NistP256::new(public, flags, handle)
+            .unwrap()
+            .into()
     }
 
     #[test]
     fn parses_sk_ed25519_stub() {
-        let key = sk_ed25519_key(SK_FLAG_USER_PRESENCE | SK_FLAG_USER_VERIFICATION, b"handle-1");
+        let key = sk_ed25519_key(
+            SK_FLAG_USER_PRESENCE | SK_FLAG_USER_VERIFICATION,
+            b"handle-1",
+        );
         let pem = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
         let info = SkKeyInfo::from_openssh(&pem, None).unwrap();
         assert_eq!(info.public_key, *key.public_key());

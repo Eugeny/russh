@@ -182,14 +182,13 @@ impl server::Handler for RecordingServer {
 }
 
 async fn connect() -> (client::Handle<AcceptServerKey>, Accepted) {
-    let mut server_config = server::Config::default();
-    server_config.inactivity_timeout = None;
-    server_config.auth_rejection_time = Duration::from_millis(1);
-    server_config.auth_rejection_time_initial = Some(Duration::from_millis(1));
-    server_config
-        .keys
-        .push(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
-    let server_config = Arc::new(server_config);
+    let server_config = Arc::new(server::Config {
+        inactivity_timeout: None,
+        auth_rejection_time: Duration::from_millis(1),
+        auth_rejection_time_initial: Some(Duration::from_millis(1)),
+        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
 
     let accepted = Accepted::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -211,12 +210,10 @@ async fn connect() -> (client::Handle<AcceptServerKey>, Accepted) {
     (session, accepted)
 }
 
-fn with_timeout<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
-    async {
-        tokio::time::timeout(Duration::from_secs(20), f)
-            .await
-            .expect("timed out")
-    }
+async fn with_timeout<F: std::future::Future>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(20), f)
+        .await
+        .expect("timed out")
 }
 
 // ---------------------------------------------------------------------------
