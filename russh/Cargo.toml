@@ -1,6 +1,6 @@
 [package]
 name = "russh"
-version = "0.66.1"
+version = "0.66.2"
 description = "A client and server SSH library."
 authors = ["Pierre-Étienne Meunier <pe@pijul.org>"]
 edition = "2024"
@@ -69,7 +69,7 @@ rand.workspace = true
 rand_core = { version = "0.10.0" }
 ring = { version = "0.17.14", optional = true }
 rsa = { version = "0.10", optional = true }
-russh-cryptovec = { version = "0.66.0", path = "../cryptovec", features = [
+russh-cryptovec = { version = "0.66.2", path = "../cryptovec", features = [
     "ssh-encoding",
 ] }
 russh-util = { version = "0.66.0", path = "../russh-util" }

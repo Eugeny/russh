@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.66.1"
+version = "0.66.2"
 dependencies = [
  "aes",
  "anyhow",
@@ -2775,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "russh-cryptovec"
-version = "0.66.0"
+version = "0.66.2"
 dependencies = [
  "log",
  "nix 0.31.3",
