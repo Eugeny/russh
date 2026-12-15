@@ -232,9 +232,7 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
             // "Lines starting with ‘#’ and empty lines are interpreted as comments."
             continue;
         }
-        let tokens = line.splitn(2, ' ').collect::<Vec<&str>>();
-        if tokens.len() == 2 {
-            let (key, value) = (tokens.first().unwrap_or(&""), tokens.get(1).unwrap_or(&""));
+        if let Some((key, value)) = split_keyword(line) {
             let lower = key.to_lowercase();
             if lower != "host" {
                 found_params = true;
@@ -365,6 +363,19 @@ pub enum AddKeysToAgent {
     Ask,
     #[default]
     No,
+}
+
+/// Splits a line into its keyword and its arguments. As in ssh_config(5), the
+/// keyword is separated from its arguments by whitespace (spaces or tabs),
+/// or by optional whitespace and exactly one `=`
+fn split_keyword(line: &str) -> Option<(&str, &str)> {
+    let (key, rest) = line.split_at(line.find(|c: char| c.is_whitespace() || c == '=')?);
+    let rest = rest.trim_start();
+    let value = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    if key.is_empty() || value.is_empty() {
+        return None;
+    }
+    Some((key, value))
 }
 
 /// Same rule as OpenSSH's `valid_hostname()`, see CVE-2023-51385. The proxy
@@ -590,6 +601,32 @@ Host *
         assert!(config.proxy_command_argv("ssh -l %u -W %h:%p b").is_err());
         // The user is not validated when the template has no %u
         assert!(config.proxy_command_argv("nc %h %p").is_ok());
+    }
+
+    #[test]
+    fn keyword_separators() {
+        // ssh_config(5): "Configuration options may be separated by whitespace
+        // or optional whitespace and exactly one '='"
+        const CONFIG: &str = "Host\ta.test_host\n\
+                              \tUser\ta\n\
+                              \tPort=2222\n\
+                              \tHostname = alias_of_a\n\
+                              \tAddKeysToAgent  yes\n\
+                              Host b.test_host\n\
+                              \tUser b\n";
+
+        let config = parse(CONFIG, "a.test_host").expect("parse");
+        assert_eq!("a", config.user());
+        assert_eq!(2222, config.port());
+        assert_eq!("alias_of_a", config.host());
+        assert_eq!(
+            Some(AddKeysToAgent::Yes),
+            config.host_config.add_keys_to_agent
+        );
+
+        let config = parse(CONFIG, "b.test_host").expect("parse");
+        assert_eq!("b", config.user());
+        assert_eq!(22, config.port());
     }
 
     #[test]
