@@ -563,8 +563,8 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
-                    // The CHANNEL_CLOSE message must be sent to the server at this point or the session
-                    // will not be released.
+                    // The CHANNEL_CLOSE message must be sent to the server at this point unless
+                    // already sent locally (RFC 4254 §5.3).
                     enc.close_from_peer(channel_num)?;
                 }
                 // Forward the close to the channel before removing it, so that
@@ -743,7 +743,9 @@ impl Session {
                             if let Some(ref mut enc) = self.common.encrypted {
                                 trace!("Received channel keep alive message: {req:?}",);
                                 self.common.wants_reply = false;
-                                if let Some(ch) = enc.channels.get(&channel_num) {
+                                if let Some(ch) = enc.channels.get(&channel_num)
+                                    && !ch.local_close_sent
+                                {
                                     push_packet!(enc.write, {
                                         map_err!(msg::CHANNEL_SUCCESS.encode(&mut enc.write))?;
                                         map_err!(ch.recipient_channel.encode(&mut enc.write))?;
@@ -761,7 +763,9 @@ impl Session {
                             && let Some(ref mut enc) = self.common.encrypted
                         {
                             self.common.wants_reply = false;
-                            if let Some(ch) = enc.channels.get(&channel_num) {
+                            if let Some(ch) = enc.channels.get(&channel_num)
+                                && !ch.local_close_sent
+                            {
                                 push_packet!(enc.write, {
                                     map_err!(msg::CHANNEL_FAILURE.encode(&mut enc.write))?;
                                     map_err!(ch.recipient_channel.encode(&mut enc.write))?;
@@ -896,6 +900,7 @@ impl Session {
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
+                    local_close_sent: false,
                 };
 
                 let (channel, channel_ref) = Channel::new(

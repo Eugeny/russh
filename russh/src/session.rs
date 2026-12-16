@@ -276,7 +276,9 @@ impl<C> CommonSession<C> {
 
 impl Encrypted {
     pub fn byte(&mut self, channel: ChannelId, msg: u8) -> Result<(), crate::Error> {
-        if let Some(channel) = self.channels.get(&channel) {
+        if let Some(channel) = self.channels.get(&channel)
+            && !channel.local_close_sent
+        {
             push_packet!(self.write, {
                 self.write.push(msg);
                 channel.recipient_channel.encode(&mut self.write)?;
@@ -286,32 +288,63 @@ impl Encrypted {
     }
 
     pub fn eof(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        if let Some(channel) = self.has_pending_data_mut(channel) {
-            channel.pending_eof = true;
-        } else {
-            self.byte(channel, msg::CHANNEL_EOF)?;
+        if let Some(ch) = self.channels.get_mut(&channel) {
+            if ch.local_close_sent || ch.pending_close {
+                return Ok(());
+            }
+            if !ch.pending_data.is_empty() {
+                ch.pending_eof = true;
+                return Ok(());
+            }
         }
-        Ok(())
+        self.byte(channel, msg::CHANNEL_EOF)
     }
 
+    /// Initiate a local channel close.
+    ///
+    /// Per RFC 4254 §5.3, the channel remains registered after sending our
+    /// `SSH_MSG_CHANNEL_CLOSE` until the peer's `SSH_MSG_CHANNEL_CLOSE` arrives
+    /// (handled by [`Self::close_from_peer`]), so the reply passes
+    /// `is_established_channel` and the channel ID is not reused prematurely.
     pub fn close(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        if let Some(channel) = self.has_pending_data_mut(channel) {
-            channel.pending_close = true;
-        } else {
-            self.byte(channel, msg::CHANNEL_CLOSE)?;
-            self.channels.remove(&channel);
+        if let Some(ch) = self.channels.get_mut(&channel) {
+            if ch.local_close_sent {
+                return Ok(());
+            }
+            if !ch.pending_data.is_empty() {
+                ch.pending_close = true;
+                return Ok(());
+            }
+            ch.local_close_sent = true;
+            let recipient_channel = ch.recipient_channel;
+            push_packet!(self.write, {
+                self.write.push(msg::CHANNEL_CLOSE);
+                recipient_channel.encode(&mut self.write)?;
+            });
         }
         Ok(())
     }
 
+    /// Complete channel teardown on receiving `SSH_MSG_CHANNEL_CLOSE` from the peer.
+    ///
+    /// Removes the channel (dropping any unsent pending data) and replies with
+    /// `SSH_MSG_CHANNEL_CLOSE` unless we have already sent one (RFC 4254 §5.3).
     pub(crate) fn close_from_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        self.byte(channel, msg::CHANNEL_CLOSE)?;
-        self.channels.remove(&channel);
+        if let Some(ch) = self.channels.remove(&channel)
+            && !ch.local_close_sent
+        {
+            push_packet!(self.write, {
+                self.write.push(msg::CHANNEL_CLOSE);
+                ch.recipient_channel.encode(&mut self.write)?;
+            });
+        }
         Ok(())
     }
 
     pub fn sender_window_size(&self, channel: ChannelId) -> usize {
-        if let Some(channel) = self.channels.get(&channel) {
+        if let Some(channel) = self.channels.get(&channel)
+            && !channel.local_close_sent
+        {
             channel.sender_window_size as usize
         } else {
             0
@@ -325,6 +358,9 @@ impl Encrypted {
         target: u32,
     ) -> Result<bool, crate::Error> {
         if let Some(channel) = self.channels.get_mut(&channel) {
+            if channel.local_close_sent {
+                return Ok(false);
+            }
             trace!(
                 "adjust_window_size, channel = {}, size = {},",
                 channel.sender_channel, target
@@ -462,12 +498,6 @@ impl Encrypted {
             self.flush_pending_with_writer(writer, channel_id, is_rekeying)?;
         }
         Ok(())
-    }
-
-    fn has_pending_data_mut(&mut self, channel: ChannelId) -> Option<&mut ChannelParams> {
-        self.channels
-            .get_mut(&channel)
-            .filter(|c| !c.pending_data.is_empty())
     }
 
     pub fn has_pending_data(&self, channel: ChannelId) -> bool {
@@ -614,6 +644,9 @@ impl Encrypted {
         let buf0 = buf0.into();
         if let Some(channel) = self.channels.get_mut(&channel) {
             assert!(channel.confirmed);
+            if channel.local_close_sent || channel.pending_close {
+                return Ok(());
+            }
             if !channel.pending_data.is_empty() || is_rekeying {
                 channel.pending_data.push_back((buf0, None, 0));
                 return Ok(());
@@ -638,6 +671,9 @@ impl Encrypted {
         let buf0 = buf0.into();
         if let Some(channel) = self.channels.get_mut(&channel) {
             assert!(channel.confirmed);
+            if channel.local_close_sent || channel.pending_close {
+                return Ok(());
+            }
             if !channel.pending_data.is_empty() || is_rekeying {
                 channel.pending_data.push_back((buf0, None, 0));
                 return Ok(());
@@ -667,6 +703,9 @@ impl Encrypted {
         let buf0 = buf0.into();
         if let Some(channel) = self.channels.get_mut(&channel) {
             assert!(channel.confirmed);
+            if channel.local_close_sent || channel.pending_close {
+                return Ok(());
+            }
             if !channel.pending_data.is_empty() || is_rekeying {
                 channel.pending_data.push_back((buf0, Some(ext), 0));
                 return Ok(());
@@ -690,6 +729,9 @@ impl Encrypted {
         let buf0 = buf0.into();
         if let Some(channel) = self.channels.get_mut(&channel) {
             assert!(channel.confirmed);
+            if channel.local_close_sent || channel.pending_close {
+                return Ok(());
+            }
             if !channel.pending_data.is_empty() || is_rekeying {
                 channel.pending_data.push_back((buf0, Some(ext), 0));
                 return Ok(());
@@ -799,6 +841,7 @@ impl Encrypted {
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
+                    local_close_sent: false,
                 });
                 return ChannelId(self.last_channel_id.0);
             }
@@ -928,6 +971,7 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            local_close_sent: false,
         }
     }
 
@@ -982,6 +1026,7 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            local_close_sent: false,
         }
     }
 
@@ -1011,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_pending_replays_deferred_close_and_removes_channel() {
+    fn flush_pending_replays_deferred_close_and_awaits_peer_close() {
         let channel_id = ChannelId(11);
         let mut encrypted = test_encrypted();
         encrypted
@@ -1023,7 +1068,14 @@ mod tests {
             packet_types(&encrypted.write),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels[&channel_id].local_close_sent);
+
+        encrypted.close_from_peer(channel_id).unwrap();
         assert!(!encrypted.channels.contains_key(&channel_id));
+        assert_eq!(
+            packet_types(&encrypted.write),
+            vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
+        );
     }
 
     #[test]
@@ -1069,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_all_pending_replays_deferred_close_and_removes_channel() {
+    fn flush_all_pending_replays_deferred_close_and_awaits_peer_close() {
         let channel_id = ChannelId(2);
         let mut encrypted = test_encrypted();
         encrypted
@@ -1081,7 +1133,14 @@ mod tests {
             packet_types(&encrypted.write),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels[&channel_id].local_close_sent);
+
+        encrypted.close_from_peer(channel_id).unwrap();
         assert!(!encrypted.channels.contains_key(&channel_id));
+        assert_eq!(
+            packet_types(&encrypted.write),
+            vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
+        );
     }
 
     #[test]
@@ -1098,30 +1157,128 @@ mod tests {
 
         encrypted.flush_all_pending().unwrap();
 
-        let packet_types = packet_types(&encrypted.write);
+        let packets = packet_types(&encrypted.write);
         assert_eq!(
-            packet_types
+            packets
                 .iter()
                 .filter(|&&msg_type| msg_type == msg::CHANNEL_DATA)
                 .count(),
             2
         );
         assert_eq!(
-            packet_types
+            packets
                 .iter()
                 .filter(|&&msg_type| msg_type == msg::CHANNEL_EOF)
                 .count(),
             1
         );
         assert_eq!(
-            packet_types
+            packets
                 .iter()
                 .filter(|&&msg_type| msg_type == msg::CHANNEL_CLOSE)
                 .count(),
             1
         );
         assert!(encrypted.channels.contains_key(&channel_a));
+        assert!(!encrypted.channels[&channel_a].local_close_sent);
+        assert!(encrypted.channels[&channel_b].local_close_sent);
+
+        encrypted.close_from_peer(channel_b).unwrap();
         assert!(!encrypted.channels.contains_key(&channel_b));
+        assert_eq!(
+            packet_types(&encrypted.write)
+                .iter()
+                .filter(|&&msg_type| msg_type == msg::CHANNEL_CLOSE)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn local_close_is_idempotent_and_suppresses_further_outgoing_packets() {
+        let channel_id = ChannelId(30);
+        let mut encrypted = test_encrypted();
+        encrypted
+            .channels
+            .insert(channel_id, test_ready_channel(channel_id, 77));
+
+        encrypted.close(channel_id).unwrap();
+        assert!(encrypted.channels[&channel_id].local_close_sent);
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+
+        // Repeated close and subsequent outgoing channel traffic must be no-ops.
+        encrypted.close(channel_id).unwrap();
+        encrypted.eof(channel_id).unwrap();
+        encrypted.byte(channel_id, msg::CHANNEL_EOF).unwrap();
+        encrypted
+            .data(channel_id, Bytes::from_static(b"after close"), false)
+            .unwrap();
+        encrypted
+            .extended_data(channel_id, 1, Bytes::from_static(b"ext after close"), false)
+            .unwrap();
+        let mut writer = PacketWriter::clear();
+        encrypted
+            .data_with_writer(
+                &mut writer,
+                channel_id,
+                Bytes::from_static(b"direct after close"),
+                false,
+            )
+            .unwrap();
+        encrypted
+            .extended_data_with_writer(
+                &mut writer,
+                channel_id,
+                1,
+                Bytes::from_static(b"direct ext after close"),
+                false,
+            )
+            .unwrap();
+        assert!(
+            !encrypted
+                .adjust_window_size(channel_id, &[0u8; 1024], 1024)
+                .unwrap()
+        );
+        assert_eq!(encrypted.sender_window_size(channel_id), 0);
+        assert!(writer.buffer().buffer.is_empty());
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+
+        // Peer's RFC 4254 §5.3 CHANNEL_CLOSE reply removes the channel without
+        // sending a duplicate CHANNEL_CLOSE.
+        encrypted.close_from_peer(channel_id).unwrap();
+        assert!(!encrypted.channels.contains_key(&channel_id));
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+    }
+
+    #[test]
+    fn peer_close_before_deferred_local_close_replies_once_and_drops_pending_data() {
+        let channel_id = ChannelId(31);
+        let mut encrypted = test_encrypted();
+        encrypted.channels.insert(
+            channel_id,
+            test_channel_windowed(channel_id, 88, 0, false, false),
+        );
+
+        // Local close is deferred while pending data awaits peer window.
+        encrypted.close(channel_id).unwrap();
+        assert!(encrypted.channels[&channel_id].pending_close);
+        assert!(!encrypted.channels[&channel_id].local_close_sent);
+        assert!(encrypted.write.is_empty());
+
+        // Subsequent data/eof after a deferred local close are ignored.
+        encrypted
+            .data(channel_id, Bytes::from_static(b"ignored"), false)
+            .unwrap();
+        encrypted.eof(channel_id).unwrap();
+        assert_eq!(encrypted.channels[&channel_id].pending_data.len(), 1);
+        assert!(!encrypted.channels[&channel_id].pending_eof);
+
+        // Peer closes before we ever emitted CHANNEL_CLOSE: drop pending data
+        // and send exactly one CHANNEL_CLOSE reply.
+        encrypted.close_from_peer(channel_id).unwrap();
+        assert!(!encrypted.channels.contains_key(&channel_id));
+        assert!(!encrypted.has_any_pending_data());
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
     }
 
     #[test]
@@ -1313,7 +1470,10 @@ mod tests {
             clear_packet_types(&writer.buffer().buffer),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels[&channel_id].local_close_sent);
+        encrypted.close_from_peer(channel_id).unwrap();
         assert!(!encrypted.channels.contains_key(&channel_id));
+        assert!(encrypted.write.is_empty());
     }
 
     #[test]

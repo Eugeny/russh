@@ -778,10 +778,55 @@ mod tests {
         assert!(!handler.exec_called, "exec_request fired after channel_close");
     }
 
+    #[tokio::test]
+    async fn local_close_keeps_channel_until_peer_close_reply() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let mut handler = ChannelCallbackProbe::default();
+
+        let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
+        for x in [channel.0, 100, 1 << 20, 32768] {
+            x.encode(&mut confirmation).unwrap();
+        }
+        session
+            .process_packet(&mut handler, &confirmation)
+            .await
+            .unwrap();
+        assert!(session.common.is_established_channel(channel));
+
+        // Local close emits CHANNEL_CLOSE but keeps the channel registered until
+        // the peer's CHANNEL_CLOSE reply arrives (RFC 4254 §5.3).
+        session.close(channel).unwrap();
+        assert!(session.common.is_established_channel(channel));
+        let write_len_after_local_close = session.common.encrypted.as_ref().unwrap().write.len();
+        assert!(write_len_after_local_close > 0);
+
+        // Outgoing channel requests/data after local close must be suppressed.
+        session.exit_status_request(channel, 0).unwrap();
+        session.data(channel, Bytes::from_static(b"ignored")).unwrap();
+        assert_eq!(
+            session.common.encrypted.as_ref().unwrap().write.len(),
+            write_len_after_local_close
+        );
+
+        // Peer's CHANNEL_CLOSE reply completes teardown without sending a second
+        // CHANNEL_CLOSE, and invokes handler.channel_close.
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        assert!(handler.close_called);
+        assert!(!session.common.is_established_channel(channel));
+        assert_eq!(
+            session.common.encrypted.as_ref().unwrap().write.len(),
+            write_len_after_local_close
+        );
+    }
+
     #[derive(Default)]
     struct ChannelCallbackProbe {
         exec_called: bool,
         window_adjusted_called: bool,
+        close_called: bool,
     }
 
     impl Handler for ChannelCallbackProbe {
@@ -804,6 +849,15 @@ mod tests {
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
             self.window_adjusted_called = true;
+            Ok(())
+        }
+
+        async fn channel_close(
+            &mut self,
+            _channel: ChannelId,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.close_called = true;
             Ok(())
         }
     }
@@ -1532,7 +1586,7 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
-                    // Reply with CHANNEL_CLOSE per RFC 4254 Section 5.3.
+                    // Reply with CHANNEL_CLOSE per RFC 4254 Section 5.3 unless already sent locally.
                     enc.close_from_peer(channel_num)?;
                 }
                 // Forward the close to the channel before removing it, so that
@@ -2141,6 +2195,7 @@ impl Session {
             pending_data: std::collections::VecDeque::new(),
             pending_eof: false,
             pending_close: false,
+            local_close_sent: false,
         };
 
         let (channel, channel_ref) = Channel::new(
