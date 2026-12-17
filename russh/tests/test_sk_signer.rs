@@ -2,21 +2,20 @@
 //! software authenticator standing in for the hardware.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::keys::agent::AgentIdentity;
 use russh::keys::signature::Verifier;
-#[cfg(feature = "key-ecdsa")]
-use russh::keys::sk::SK_FLAG_USER_VERIFICATION;
 use russh::keys::sk::{
-    SK_FLAG_USER_PRESENCE, SecurityKeyDevice, SkAssertion, SkAuthError, SkError, SkKeyInfo,
-    SkSignRequest, SkSigner,
+    SK_FLAG_USER_PRESENCE, SK_FLAG_USER_VERIFICATION, SecurityKeyDevice, SkAssertion, SkAuthError,
+    SkError, SkKeyInfo, SkSignRequest, SkSigner,
 };
-use russh::keys::ssh_encoding::{Decode, Decoder};
+use russh::keys::ssh_encoding::{self, Decode, Decoder};
+use russh::keys::ssh_key::certificate::{Builder, CertType};
 #[cfg(feature = "key-ecdsa")]
 use russh::keys::ssh_key::private::SkEcdsaSha2NistP256;
 use russh::keys::ssh_key::private::SkEd25519;
-use russh::keys::ssh_key::{self, Algorithm, PrivateKey, Signature, public};
+use russh::keys::ssh_key::{self, Algorithm, Certificate, PrivateKey, Signature, public};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Signer, client, server};
 use sha2::{Digest, Sha256};
@@ -34,12 +33,19 @@ enum Credential {
 #[derive(Debug)]
 struct Declined;
 
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("declined")
+    }
+}
+
 /// Behaves like an authenticator: signs
 /// `SHA256(application) || flags || counter || clientDataHash`, with the
 /// counter increasing on every use.
 struct FakeAuthenticator {
     credential: Credential,
-    /// The flags the authenticator reports (UP, and UV if it was done).
+    /// The flags the authenticator reports: by default, the user was present
+    /// and verified, which satisfies every key.
     auth_flags: u8,
     counter: u32,
     decline: Arc<AtomicBool>,
@@ -52,7 +58,7 @@ impl FakeAuthenticator {
     fn new(credential: Credential) -> Self {
         Self {
             credential,
-            auth_flags: 0x01,
+            auth_flags: 0x05,
             counter: 40,
             decline: Arc::new(AtomicBool::new(false)),
             truncate: false,
@@ -100,13 +106,17 @@ impl SecurityKeyDevice for FakeAuthenticator {
 }
 
 fn ed25519_credential(seed: u8) -> (SkKeyInfo, Credential) {
+    ed25519_credential_with_flags(seed, SK_FLAG_USER_PRESENCE)
+}
+
+/// `flags` are the key flags of the stub.
+fn ed25519_credential_with_flags(seed: u8, flags: u8) -> (SkKeyInfo, Credential) {
     let signing = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
     let public = public::SkEd25519::new(
         public::Ed25519PublicKey(signing.verifying_key().to_bytes()),
         "ssh:",
     );
-    let key =
-        PrivateKey::from(SkEd25519::new(public, SK_FLAG_USER_PRESENCE, vec![seed; 64]).unwrap());
+    let key = PrivateKey::from(SkEd25519::new(public, flags, vec![seed; 64]).unwrap());
     (
         SkKeyInfo::from_private_key(&key).unwrap(),
         Credential::Ed25519(signing),
@@ -157,9 +167,21 @@ impl client::Handler for AcceptServerKey {
     }
 }
 
-type Accepted = Arc<Mutex<Vec<(String, Algorithm, ssh_key::PublicKey)>>>;
+/// An authentication the server accepted.
+#[derive(Debug)]
+struct AcceptedAuth {
+    user: String,
+    algorithm: Algorithm,
+    /// The key that signed: the subject key, for a certificate.
+    key: public::KeyData,
+    /// The certificate, if the user authenticated with one.
+    certificate: Option<Certificate>,
+}
 
-/// Accepts every key whose signature verified, and remembers it.
+type Accepted = Arc<Mutex<Vec<AcceptedAuth>>>;
+
+/// Accepts every key or certificate whose signature verified, and remembers
+/// it.
 struct RecordingServer {
     accepted: Accepted,
 }
@@ -172,13 +194,53 @@ impl server::Handler for RecordingServer {
         user: &str,
         public_key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        self.accepted.lock().unwrap().push((
-            user.to_owned(),
-            public_key.algorithm.clone(),
-            public_key.public_key.clone(),
-        ));
+        self.accepted.lock().unwrap().push(AcceptedAuth {
+            user: user.to_owned(),
+            algorithm: public_key.algorithm.clone(),
+            key: public_key.public_key.key_data().clone(),
+            certificate: None,
+        });
         Ok(server::Auth::Accept)
     }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &Certificate,
+    ) -> Result<server::Auth, Self::Error> {
+        self.accepted.lock().unwrap().push(AcceptedAuth {
+            user: user.to_owned(),
+            algorithm: certificate.algorithm(),
+            key: certificate.public_key().clone(),
+            certificate: Some(certificate.clone()),
+        });
+        Ok(server::Auth::Accept)
+    }
+}
+
+/// A user certificate for `subject`, signed by a throwaway CA.
+fn user_certificate(subject: &ssh_key::PublicKey) -> Certificate {
+    let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut builder =
+        Builder::new_with_random_nonce(&mut rand::rng(), subject.clone(), now - 60, now + 3600)
+            .unwrap();
+    builder.cert_type(CertType::User).unwrap();
+    builder.valid_principal("alice").unwrap();
+    builder.sign(&ca).unwrap()
+}
+
+/// The signature `auth_sign` appended to `to_sign`.
+fn appended_signature(signed: &[u8], to_sign: &[u8]) -> Signature {
+    // The data is returned with the signature appended as a string.
+    assert!(signed.starts_with(to_sign));
+    let mut reader = Decoder::new(&signed[to_sign.len()..]).unwrap();
+    let encoded = Vec::<u8>::decode(&mut reader).unwrap();
+    assert_eq!(reader.remaining_len(), 0, "trailing bytes");
+    Signature::decode(&mut Decoder::new(&encoded[..]).unwrap()).unwrap()
 }
 
 async fn connect() -> (client::Handle<AcceptServerKey>, Accepted) {
@@ -243,12 +305,13 @@ async fn authenticates_against_a_russh_server() {
 
         // The server verified an sk signature and handed us the key.
         let accepted = accepted.lock().unwrap();
-        let [(user, accepted_algorithm, accepted_key)] = &accepted[..] else {
+        let [auth] = &accepted[..] else {
             panic!("{algorithm}: expected one accepted key, got {accepted:?}");
         };
-        assert_eq!(user, "alice");
-        assert_eq!(*accepted_algorithm, algorithm);
-        assert_eq!(*accepted_key, public_key);
+        assert_eq!(auth.user, "alice");
+        assert_eq!(auth.algorithm, algorithm);
+        assert_eq!(auth.key, *public_key.key_data());
+        assert!(auth.certificate.is_none());
 
         // The device was asked once, with what the stub says.
         let requests = requests.lock().unwrap();
@@ -266,10 +329,92 @@ async fn authenticates_against_a_russh_server() {
     }
 }
 
+/// The same with an OpenSSH certificate for the security key: the signer is
+/// asked for the certificate, signs with its subject key, and the server
+/// accepts the certificate.
+#[tokio::test]
+async fn authenticates_with_a_certificate_against_a_russh_server() {
+    for (info, credential) in credentials() {
+        let (mut session, accepted) = connect().await;
+        let device = FakeAuthenticator::new(credential);
+        let requests = device.requests.clone();
+        let algorithm = info.public_key.algorithm();
+        let certificate = user_certificate(&info.public_key);
+        let mut signer = SkSigner::new(info.clone(), device);
+
+        let result = with_timeout(session.authenticate_certificate_with(
+            "alice",
+            certificate.clone(),
+            None,
+            &mut signer,
+        ))
+        .await
+        .unwrap();
+        assert!(result.success(), "{algorithm}: {result:?}");
+
+        // The server verified the sk signature against the subject key and
+        // handed us the certificate.
+        let accepted = accepted.lock().unwrap();
+        let [auth] = &accepted[..] else {
+            panic!("{algorithm}: expected one accepted certificate, got {accepted:?}");
+        };
+        assert_eq!(auth.user, "alice");
+        assert_eq!(auth.algorithm, algorithm);
+        assert_eq!(auth.key, *info.public_key.key_data());
+        assert_eq!(auth.certificate.as_ref(), Some(&certificate));
+
+        // The device was asked once, as for the key alone, and what it signed
+        // is the request that names the certificate.
+        let requests = requests.lock().unwrap();
+        let [request] = &requests[..] else {
+            panic!("{algorithm}: expected one request, got {requests:?}");
+        };
+        assert_eq!(request.algorithm, algorithm);
+        assert_eq!(request.application, "ssh:");
+        assert_eq!(request.key_handle, info.key_handle);
+        let certificate_type = algorithm.to_certificate_type();
+        assert!(
+            request
+                .data
+                .windows(certificate_type.len())
+                .any(|window| window == certificate_type.as_bytes()),
+            "{algorithm}: {certificate_type} is not in the signed data"
+        );
+    }
+}
+
+/// A certificate for another key is refused like another key, without
+/// bothering the device.
+#[tokio::test]
+async fn certificate_for_another_key_is_refused() {
+    let (info, credential) = ed25519_credential(4);
+    let (other, _) = ed25519_credential(5);
+    let (mut session, accepted) = connect().await;
+    let device = FakeAuthenticator::new(credential);
+    let requests = device.requests.clone();
+    let mut signer = SkSigner::new(info, device);
+
+    let err = with_timeout(session.authenticate_certificate_with(
+        "alice",
+        user_certificate(&other.public_key),
+        None,
+        &mut signer,
+    ))
+    .await
+    .unwrap_err();
+    assert!(matches!(err, SkAuthError::KeyMismatch), "{err:?}");
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(accepted.lock().unwrap().is_empty());
+
+    assert_session_usable(&mut session).await;
+}
+
 /// What the device produced verifies with `ssh-key`'s sk verifier, and the
 /// flags and counter the authenticator reported are what is in the signature.
-/// Run with many messages so that ECDSA components of every size and with and
-/// without the high bit are converted.
+/// Run with many messages so that ECDSA components with and without the high
+/// bit are converted. Components shorter than 32 bytes are too rare to count
+/// on here: see `ecdsa_short_components_verify`, and the unit tests of the
+/// conversion in `sk.rs`.
 #[tokio::test]
 async fn signature_verifies_with_ssh_key() {
     for (info, credential) in credentials() {
@@ -289,13 +434,7 @@ async fn signature_verifies_with_ssh_key() {
                 .await
                 .unwrap();
 
-            // The data is returned with the signature appended as a string.
-            assert!(signed.starts_with(&to_sign));
-            let mut reader = Decoder::new(&signed[to_sign.len()..]).unwrap();
-            let encoded = Vec::<u8>::decode(&mut reader).unwrap();
-            assert_eq!(reader.remaining_len(), 0, "{algorithm}: trailing bytes");
-
-            let signature = Signature::decode(&mut Decoder::new(&encoded[..]).unwrap()).unwrap();
+            let signature = appended_signature(&signed, &to_sign);
             assert_eq!(signature.algorithm(), algorithm);
             Verifier::verify(&info.public_key, &to_sign, &signature)
                 .unwrap_or_else(|e| panic!("{algorithm}: signature {i} rejected: {e}"));
@@ -309,6 +448,39 @@ async fn signature_verifies_with_ssh_key() {
             assert!(Verifier::verify(&info.public_key, b"other", &signature).is_err());
         }
     }
+}
+
+/// An ECDSA signature with a component shorter than 32 bytes (about one in
+/// 128) goes through the DER conversion and still verifies. The fake signs
+/// deterministically, so the search always ends on the same message.
+#[cfg(feature = "key-ecdsa")]
+#[tokio::test]
+async fn ecdsa_short_components_verify() {
+    let (info, credential) = p256_credential(2);
+    let identity = AgentIdentity::from(info.public_key.clone());
+    let mut signer = SkSigner::new(info.clone(), FakeAuthenticator::new(credential));
+
+    for i in 0..4096u32 {
+        let to_sign = format!("short component search {i}").into_bytes();
+        let signed = signer
+            .auth_sign(&identity, None, to_sign.clone())
+            .await
+            .unwrap();
+        let signature = appended_signature(&signed, &to_sign);
+
+        // mpint r, mpint s, then the flags and counter.
+        let mut reader = Decoder::new(signature.as_bytes()).unwrap();
+        let short = (0..2).any(|_| {
+            let component = Vec::<u8>::decode(&mut reader).unwrap();
+            component.iter().skip_while(|&&b| b == 0).count() < 32
+        });
+        if short {
+            Verifier::verify(&info.public_key, &to_sign, &signature)
+                .unwrap_or_else(|e| panic!("signature {i} rejected: {e}"));
+            return;
+        }
+    }
+    panic!("no short ECDSA component in 4096 signatures");
 }
 
 /// What a client does after a signer failed, in the order Tabby does it.
@@ -450,19 +622,226 @@ async fn malformed_device_signature_is_an_error() {
     }
 }
 
-/// Rendering an error must not reveal the key handle.
-#[test]
-fn errors_and_requests_do_not_show_the_key_handle() {
+/// An authenticator that answers without the user presence the key requires
+/// is an error here, not an attempt the server rejects.
+#[tokio::test]
+async fn missing_user_presence_is_refused() {
+    let (info, credential) = ed25519_credential(6);
+    let (mut session, accepted) = connect().await;
+    let mut device = FakeAuthenticator::new(credential);
+    device.auth_flags = 0;
+    let requests = device.requests.clone();
+    let public_key = info.public_key.clone();
+    let mut signer = SkSigner::new(info, device);
+
+    let err =
+        with_timeout(session.authenticate_publickey_with("alice", public_key, None, &mut signer))
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SkAuthError::Signature(SkError::AuthFlagsMissing {
+                required: 0x01,
+                returned: 0x00,
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(accepted.lock().unwrap().is_empty());
+
+    assert_session_usable(&mut session).await;
+}
+
+/// A `verify-required` key needs the authenticator to report the user
+/// verification, and a `no-touch-required` key needs nothing.
+#[tokio::test]
+async fn user_verification_follows_the_key_flags() {
+    // Touched, but no PIN.
+    let (info, credential) =
+        ed25519_credential_with_flags(7, SK_FLAG_USER_PRESENCE | SK_FLAG_USER_VERIFICATION);
+    let identity = AgentIdentity::from(info.public_key.clone());
+    let mut device = FakeAuthenticator::new(credential);
+    device.auth_flags = 0x01;
+    let mut signer = SkSigner::new(info, device);
+    let err = signer
+        .auth_sign(&identity, None, b"data".to_vec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SkAuthError::Signature(SkError::AuthFlagsMissing {
+                required: 0x05,
+                returned: 0x01,
+            })
+        ),
+        "{err:?}"
+    );
+
+    // With the PIN, the same signer goes through.
+    signer.device_mut().auth_flags = 0x05;
+    signer
+        .auth_sign(&identity, None, b"data".to_vec())
+        .await
+        .unwrap();
+
+    // no-touch-required: nothing to report.
+    let (info, credential) = ed25519_credential_with_flags(8, 0);
+    let identity = AgentIdentity::from(info.public_key.clone());
+    let mut device = FakeAuthenticator::new(credential);
+    device.auth_flags = 0;
+    let signed = SkSigner::new(info.clone(), device)
+        .auth_sign(&identity, None, b"data".to_vec())
+        .await
+        .unwrap();
+    let signature = appended_signature(&signed, b"data");
+    Verifier::verify(&info.public_key, b"data", &signature).unwrap();
+}
+
+/// The stub and the credential the device signed with are for different keys.
+fn mismatched_credentials() -> Vec<(SkKeyInfo, Credential)> {
+    vec![
+        (ed25519_credential(1).0, ed25519_credential(11).1),
+        #[cfg(feature = "key-ecdsa")]
+        (p256_credential(2).0, p256_credential(12).1),
+    ]
+}
+
+/// A device that signs with another credential than the stub's is an error
+/// here, not an attempt the server rejects.
+#[tokio::test]
+async fn device_signing_with_another_key_is_an_error() {
+    for (info, credential) in mismatched_credentials() {
+        let algorithm = info.public_key.algorithm();
+        let (mut session, accepted) = connect().await;
+        let device = FakeAuthenticator::new(credential);
+        let public_key = info.public_key.clone();
+        let mut signer = SkSigner::new(info, device);
+
+        let err = with_timeout(session.authenticate_publickey_with(
+            "alice",
+            public_key,
+            None,
+            &mut signer,
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SkAuthError::Signature(SkError::VerificationFailed)),
+            "{algorithm}: {err:?}"
+        );
+        assert!(accepted.lock().unwrap().is_empty());
+
+        assert_session_usable(&mut session).await;
+    }
+}
+
+/// What must not appear anywhere: the handle of `ed25519_credential(9)` is 64
+/// bytes of 9, shown here as a list of bytes, in hexadecimal and in base64.
+fn assert_handle_hidden(what: &str, shown: &str) {
+    for leak in ["9, 9, 9", "090909", "CQkJ"] {
+        assert!(
+            !shown.contains(leak),
+            "{what} shows the key handle: {shown}"
+        );
+    }
+}
+
+/// Rendering an error, a request or the key information must not reveal the
+/// key handle. The errors are the ones a signer holding that handle returns.
+#[tokio::test]
+async fn errors_and_requests_do_not_show_the_key_handle() {
+    type Error = SkAuthError<Declined>;
+    let to_sign = || b"session id and userauth request".to_vec();
     let (info, _) = ed25519_credential(9);
+    let identity = AgentIdentity::from(info.public_key.clone());
+    // A signer for the handle, with a device made to fail in `spoil`'s way.
+    let signer = |spoil: fn(&mut FakeAuthenticator)| {
+        let mut device = FakeAuthenticator::new(ed25519_credential(9).1);
+        spoil(&mut device);
+        SkSigner::new(info.clone(), device)
+    };
+    let mut errors: Vec<(&str, Error)> = Vec::new();
+
+    let err = signer(|device| device.decline.store(true, Ordering::SeqCst))
+        .auth_sign(&identity, None, to_sign())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SkAuthError::Device(Declined)), "{err:?}");
+    errors.push(("a device error", err));
+
+    let err = signer(|device| device.truncate = true)
+        .auth_sign(&identity, None, to_sign())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SkAuthError::Signature(SkError::InvalidSignature(_))),
+        "{err:?}"
+    );
+    errors.push(("a malformed signature", err));
+
+    let err = signer(|device| device.auth_flags = 0)
+        .auth_sign(&identity, None, to_sign())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SkAuthError::Signature(SkError::AuthFlagsMissing { .. })
+        ),
+        "{err:?}"
+    );
+    errors.push(("missing flags", err));
+
+    let err = signer(|device| device.credential = ed25519_credential(10).1)
+        .auth_sign(&identity, None, to_sign())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SkAuthError::Signature(SkError::VerificationFailed)),
+        "{err:?}"
+    );
+    errors.push(("a signature that does not verify", err));
+
+    let other = AgentIdentity::from(ed25519_credential(10).0.public_key);
+    let err = signer(|_| {})
+        .auth_sign(&other, None, to_sign())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SkAuthError::KeyMismatch), "{err:?}");
+    errors.push(("a key mismatch", err));
+
+    // The two a signer does not produce on its own.
+    errors.push(("a send error", Error::Send(russh::SendError {})));
+    errors.push((
+        "an encoding error",
+        Error::Encoding(ssh_encoding::Error::Length),
+    ));
+
+    for (what, err) in &errors {
+        assert_handle_hidden(what, &format!("{err} {err:?}"));
+        if let SkAuthError::Signature(inner) = err {
+            assert_handle_hidden(what, &format!("{inner} {inner:?}"));
+        }
+    }
+
+    // And neither do the request the device gets and the key information.
     let request = SkSignRequest {
         algorithm: Algorithm::SkEd25519,
-        application: info.application.clone(),
+        application: "ssh:".to_owned(),
         flags: info.flags,
         key_handle: info.key_handle.clone(),
         data: vec![],
         client_data_hash: [0; 32],
     };
-    let shown = format!("{request:?} {info:?}");
-    // The handle is 64 bytes of 9.
-    assert!(!shown.contains("9, 9, 9"), "{shown}");
+    for (what, shown) in [
+        ("the request", format!("{request:?}")),
+        ("the key information", format!("{info:?}")),
+        ("the key handle", format!("{:?}", info.key_handle)),
+    ] {
+        assert_handle_hidden(what, &shown);
+        assert!(shown.contains("<64 bytes redacted>"), "{what}: {shown}");
+    }
 }

@@ -61,7 +61,7 @@ impl SecurityKeyDevice for PlaceholderDevice {
         // A real device does a FIDO getAssertion with:
         //   rpId           = req.application
         //   clientDataHash = req.client_data_hash
-        //   allowList      = [req.key_handle]
+        //   allowList      = [req.key_handle.as_bytes()]
         //   userVerification required if req.flags & SK_FLAG_USER_VERIFICATION != 0
         // and returns the signature (raw for Ed25519, DER for ECDSA) together
         // with the flags and counter of the authenticator data.

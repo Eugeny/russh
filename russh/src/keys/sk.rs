@@ -10,12 +10,20 @@
 //!   OpenSSH security key stub (the `id_ed25519_sk` file, or what
 //!   `ssh-keygen -K` writes for a resident key);
 //! * [`SkSigner`] implements [`auth::Signer`](crate::auth::Signer), so it can
-//!   be passed to [`Handle::authenticate_publickey_with`][apw];
+//!   be passed to [`Handle::authenticate_publickey_with`][apw] or, with an
+//!   OpenSSH certificate for the key, to
+//!   [`Handle::authenticate_certificate_with`][acw];
 //! * the signature is put in its SSH wire form, including the authenticator
 //!   flags and counter, and ECDSA signatures are converted from the DER form
-//!   authenticators return ([`ecdsa_der_to_ssh_signature`]).
+//!   authenticators return ([`ecdsa_der_to_ssh_signature`]);
+//! * the authenticator's answer is checked before it is sent, so that a wrong
+//!   one is an error here instead of a failed attempt on the server: the
+//!   flags it reports must cover what the key requires, and the signature
+//!   must verify with the public key (for `sk-ecdsa-sha2-nistp256` keys, only
+//!   when russh is built with the `key-ecdsa` feature).
 //!
 //! [apw]: crate::client::Handle::authenticate_publickey_with
+//! [acw]: crate::client::Handle::authenticate_certificate_with
 //!
 //! # Wire format
 //!
@@ -47,6 +55,12 @@
 //! * [`SkAssertion::auth_flags`] is returned by the authenticator (the UP/UV
 //!   bits of the authenticator data) and is what goes into the SSH signature.
 //!
+//! The two meet in one place: every [`SK_FLAG_USER_PRESENCE`] and
+//! [`SK_FLAG_USER_VERIFICATION`] bit set in the key flags must also be set in
+//! the flags the authenticator returns, or [`SkSigner`] fails with
+//! [`SkError::AuthFlagsMissing`]. The server makes the final decision either
+//! way.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -63,7 +77,7 @@
 //!     async fn sign(&mut self, req: SkSignRequest) -> Result<SkAssertion, Self::Error> {
 //!         // getAssertion(rpId = req.application,
 //!         //              clientDataHash = req.client_data_hash,
-//!         //              allowList = [req.key_handle])
+//!         //              allowList = [req.key_handle.as_bytes()])
 //!         # let _ = req;
 //!         Err(std::io::ErrorKind::Unsupported.into())
 //!     }
@@ -86,15 +100,19 @@
 //! # Security
 //!
 //! This module never holds a PIN: asking for it belongs to the
-//! [`SecurityKeyDevice`] implementation. The key handle is redacted from the
-//! `Debug` output of the types in this module; do not log it either.
+//! [`SecurityKeyDevice`] implementation. The key handle is useless without
+//! the authenticator, but is still kept in a [`SkKeyHandle`], which is wiped
+//! when dropped and redacted from `Debug` output; do not log it either.
 
 use std::future::Future;
 
 use sha2::{Digest, Sha256};
+use signature::Verifier;
 use ssh_key::private::KeypairData;
-use ssh_key::{Algorithm, PrivateKey, PublicKey};
+use ssh_key::public::KeyData;
+use ssh_key::{Algorithm, PrivateKey, PublicKey, Signature};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::auth::Signer;
 use crate::helpers::append_signature_blob;
@@ -129,40 +147,97 @@ pub enum SkError {
     /// The signature returned by the device is malformed.
     #[error("invalid signature from the security key: {0}")]
     InvalidSignature(&'static str),
+    /// The authenticator did not report the user presence or verification
+    /// that the key requires (see [`SkKeyInfo::flags`]).
+    #[error(
+        "the security key did not report the user presence or verification the key requires \
+         (required flags {required:#04x}, returned {returned:#04x})"
+    )]
+    AuthFlagsMissing {
+        /// The [`SK_FLAG_USER_PRESENCE`] and [`SK_FLAG_USER_VERIFICATION`]
+        /// bits of the key flags.
+        required: u8,
+        /// [`SkAssertion::auth_flags`].
+        returned: u8,
+    },
+    /// The signature returned by the device does not verify with the public
+    /// key (typically another credential, or another application, signed).
+    #[error("the signature from the security key does not verify with its public key")]
+    VerificationFailed,
+}
+
+/// A FIDO key handle (credential id).
+///
+/// It is useless without the authenticator that created it, but is still
+/// treated as sensitive: the bytes are wiped when it is dropped (every clone
+/// included), and its `Debug` output only shows the length.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SkKeyHandle(Zeroizing<Vec<u8>>);
+
+impl SkKeyHandle {
+    /// Wraps a key handle. Passing a `Vec<u8>` moves it in without a copy
+    /// being left behind.
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(Zeroizing::new(bytes.into()))
+    }
+
+    /// The key handle, to give to the authenticator.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SkKeyHandle {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl From<Vec<u8>> for SkKeyHandle {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl From<&[u8]> for SkKeyHandle {
+    fn from(bytes: &[u8]) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl std::fmt::Debug for SkKeyHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes redacted>", self.0.len())
+    }
 }
 
 /// What is needed from a `sk-*` private key stub to sign with the
 /// authenticator that holds the actual private key.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkKeyInfo {
-    /// The `sk-*` public key.
+    /// The `sk-*` public key. It carries the FIDO application, see
+    /// [`SkKeyInfo::application`].
     pub public_key: PublicKey,
-    /// The FIDO application (relying party id), normally `"ssh:"`.
-    pub application: String,
     /// The key flags stored in the stub (for example
     /// [`SK_FLAG_USER_VERIFICATION`]). Not to be confused with the flags the
     /// authenticator returns, see the [module documentation](self).
     pub flags: u8,
     /// The key handle / credential id.
-    pub key_handle: Vec<u8>,
-}
-
-impl std::fmt::Debug for SkKeyInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SkKeyInfo")
-            .field("public_key", &self.public_key)
-            .field("application", &self.application)
-            .field("flags", &self.flags)
-            .field("key_handle", &redacted(&self.key_handle))
-            .finish()
-    }
-}
-
-fn redacted(bytes: &[u8]) -> String {
-    format!("<{} bytes redacted>", bytes.len())
+    pub key_handle: SkKeyHandle,
 }
 
 impl SkKeyInfo {
+    /// The FIDO application (relying party id) of the key, normally
+    /// `"ssh:"`.
+    ///
+    /// It is read from [`public_key`](Self::public_key), where it is part of
+    /// what the server verifies, so the two cannot disagree. `None` if
+    /// `public_key` is not a `sk-*` key (which [`SkKeyInfo::from_private_key`]
+    /// and [`SkKeyInfo::from_openssh`] never produce).
+    pub fn application(&self) -> Option<&str> {
+        sk_application(self.public_key.key_data())
+    }
+
     /// Extracts the security key information from a decoded `sk-*` private
     /// key. Fails with [`SkError::NotSecurityKey`] for any other key type,
     /// and with [`SkError::PassphraseRequired`] if the key is still encrypted.
@@ -170,23 +245,16 @@ impl SkKeyInfo {
         if !is_sk_algorithm(&key.algorithm()) {
             return Err(SkError::NotSecurityKey(key.algorithm()));
         }
-        let (application, flags, key_handle) = match key.key_data() {
-            KeypairData::SkEd25519(sk) => (
-                sk.public().application().to_owned(),
-                sk.flags(),
-                sk.key_handle().to_vec(),
-            ),
-            KeypairData::SkEcdsaSha2NistP256(sk) => (
-                sk.public().application().to_owned(),
-                sk.flags(),
-                sk.key_handle().to_vec(),
-            ),
+        let (flags, key_handle) = match key.key_data() {
+            KeypairData::SkEd25519(sk) => (sk.flags(), SkKeyHandle::new(sk.key_handle())),
+            KeypairData::SkEcdsaSha2NistP256(sk) => {
+                (sk.flags(), SkKeyHandle::new(sk.key_handle()))
+            }
             _ if key.is_encrypted() => return Err(SkError::PassphraseRequired),
             _ => return Err(SkError::NotSecurityKey(key.algorithm())),
         };
         Ok(Self {
             public_key: key.public_key().clone(),
-            application,
             flags,
             key_handle,
         })
@@ -224,8 +292,17 @@ fn is_sk_algorithm(algorithm: &Algorithm) -> bool {
     )
 }
 
+/// The FIDO application of a `sk-*` public key, `None` for any other key.
+fn sk_application(key: &KeyData) -> Option<&str> {
+    match key {
+        KeyData::SkEd25519(sk) => Some(sk.application()),
+        KeyData::SkEcdsaSha2NistP256(sk) => Some(sk.application()),
+        _ => None,
+    }
+}
+
 /// A request to the authenticator to sign the SSH userauth data.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkSignRequest {
     /// [`Algorithm::SkEd25519`] or [`Algorithm::SkEcdsaSha2NistP256`].
     pub algorithm: Algorithm,
@@ -234,24 +311,11 @@ pub struct SkSignRequest {
     /// The key flags from the stub, see [`SkKeyInfo::flags`].
     pub flags: u8,
     /// The key handle / credential id.
-    pub key_handle: Vec<u8>,
+    pub key_handle: SkKeyHandle,
     /// The raw SSH userauth data (session id and userauth request).
     pub data: Vec<u8>,
     /// `SHA-256(data)`, the FIDO `clientDataHash`.
     pub client_data_hash: [u8; 32],
-}
-
-impl std::fmt::Debug for SkSignRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SkSignRequest")
-            .field("algorithm", &self.algorithm)
-            .field("application", &self.application)
-            .field("flags", &self.flags)
-            .field("key_handle", &redacted(&self.key_handle))
-            .field("data", &self.data)
-            .field("client_data_hash", &self.client_data_hash)
-            .finish()
-    }
 }
 
 /// The authenticator's answer to an [`SkSignRequest`].
@@ -267,7 +331,9 @@ pub struct SkAssertion {
     ///   it with [`ecdsa_raw_to_ssh_signature`] first if needed.)
     pub signature: Vec<u8>,
     /// The flags byte of the authenticator data (UP `0x01`, UV `0x04`).
-    /// It is sent to the server as the signature's `flags`.
+    /// It is sent to the server as the signature's `flags`, and must include
+    /// the UP/UV bits the key requires ([`SkError::AuthFlagsMissing`]
+    /// otherwise).
     pub auth_flags: u8,
     /// The signature counter of the authenticator data.
     pub counter: u32,
@@ -296,11 +362,12 @@ pub enum SkAuthError<E> {
     /// The session is gone.
     #[error(transparent)]
     Send(#[from] crate::SendError),
-    /// The server asked for a signature by a key that is not the configured
-    /// security key.
+    /// The server asked for a signature by a key, or by a certificate for a
+    /// key, that is not the configured security key.
     #[error("the key to sign with is not the configured security key")]
     KeyMismatch,
-    /// The device returned a malformed signature.
+    /// The device's answer was refused: the signature is malformed or does
+    /// not verify, or the flags the key requires are missing.
     #[error(transparent)]
     Signature(#[from] SkError),
     /// The signature could not be encoded.
@@ -360,23 +427,31 @@ impl<D: SecurityKeyDevice> Signer for SkSigner<D> {
         _hash_alg: Option<ssh_key::HashAlg>,
         mut to_sign: Vec<u8>,
     ) -> Result<Vec<u8>, Self::Error> {
-        match key {
-            AgentIdentity::PublicKey { key, .. }
-                if key.key_data() == self.info.public_key.key_data() => {}
-            _ => return Err(SkAuthError::KeyMismatch),
-        }
-        let algorithm = self.info.public_key.algorithm();
-        if !is_sk_algorithm(&algorithm) {
+        // With a certificate, the key that signs is its subject key: the
+        // data to sign already names the certificate, and the signature is a
+        // plain `sk-*` one, exactly as for the key alone.
+        let subject = match key {
+            AgentIdentity::PublicKey { key, .. } => key.key_data(),
+            AgentIdentity::Certificate { certificate, .. } => certificate.public_key(),
+        };
+        if subject != self.info.public_key.key_data() {
             return Err(SkAuthError::KeyMismatch);
         }
+        // `None` if the configured key is not a `sk-*` key.
+        let Some(application) = self.info.application() else {
+            return Err(SkAuthError::KeyMismatch);
+        };
+        let algorithm = self.info.public_key.algorithm();
 
         let client_data_hash: [u8; 32] = Sha256::digest(&to_sign).into();
         let assertion = self
             .device
             .sign(SkSignRequest {
                 algorithm: algorithm.clone(),
-                application: self.info.application.clone(),
+                application: application.to_owned(),
                 flags: self.info.flags,
+                // A copy, as the device takes the request by value; it is
+                // wiped when the request is dropped.
                 key_handle: self.info.key_handle.clone(),
                 data: to_sign.clone(),
                 client_data_hash,
@@ -384,6 +459,7 @@ impl<D: SecurityKeyDevice> Signer for SkSigner<D> {
             .await
             .map_err(SkAuthError::Device)?;
 
+        check_auth_flags(self.info.flags, assertion.auth_flags)?;
         let inner = match algorithm {
             Algorithm::SkEd25519 => {
                 if assertion.signature.len() != ED25519_SIGNATURE_LEN {
@@ -395,6 +471,13 @@ impl<D: SecurityKeyDevice> Signer for SkSigner<D> {
             }
             _ => ecdsa_der_to_ssh_signature(&assertion.signature)?,
         };
+        verify_locally(
+            &self.info.public_key,
+            &to_sign,
+            &inner,
+            assertion.auth_flags,
+            assertion.counter,
+        )?;
         append_signature_blob(
             &mut to_sign,
             algorithm.as_str(),
@@ -404,6 +487,55 @@ impl<D: SecurityKeyDevice> Signer for SkSigner<D> {
         .map_err(SkAuthError::Encoding)?;
         Ok(to_sign)
     }
+}
+
+/// Checks that the authenticator reported what the key requires: every
+/// [`SK_FLAG_USER_PRESENCE`] and [`SK_FLAG_USER_VERIFICATION`] bit of the key
+/// flags must be set in the returned flags (the bits have the same values on
+/// both sides). Other bits are ignored on both sides, so a key created with
+/// `no-touch-required` does not need user presence, and an authenticator
+/// reporting more than was asked is fine.
+///
+/// The server decides in the end, as with OpenSSH; this only avoids spending
+/// an authentication attempt on an answer that cannot be accepted.
+fn check_auth_flags(key_flags: u8, auth_flags: u8) -> Result<(), SkError> {
+    let required = key_flags & (SK_FLAG_USER_PRESENCE | SK_FLAG_USER_VERIFICATION);
+    if auth_flags & required != required {
+        return Err(SkError::AuthFlagsMissing {
+            required,
+            returned: auth_flags,
+        });
+    }
+    Ok(())
+}
+
+/// Verifies the signature about to be sent, as the server will: `inner` is
+/// the signature in its SSH form, over
+/// `SHA256(application) || flags || counter || SHA256(data)`.
+///
+/// `sk-ecdsa-sha2-nistp256` signatures can only be verified when russh is
+/// built with the `key-ecdsa` feature; without it they are left to the
+/// server, as a key that could sign should not be refused here.
+fn verify_locally(
+    public_key: &PublicKey,
+    data: &[u8],
+    inner: &[u8],
+    flags: u8,
+    counter: u32,
+) -> Result<(), SkError> {
+    let algorithm = public_key.algorithm();
+    if algorithm == Algorithm::SkEcdsaSha2NistP256 && !cfg!(feature = "key-ecdsa") {
+        return Ok(());
+    }
+    // `ssh-key` keeps the flags and counter after the signature.
+    let mut bytes = Vec::with_capacity(inner.len() + 5);
+    bytes.extend_from_slice(inner);
+    bytes.push(flags);
+    bytes.extend_from_slice(&counter.to_be_bytes());
+    let signature = Signature::new(algorithm, bytes)
+        .map_err(|_| SkError::InvalidSignature("not a valid SSH signature"))?;
+    // Not the inherent `PublicKey::verify`, which is for `sshsig` signatures.
+    Verifier::verify(public_key, data, &signature).map_err(|_| SkError::VerificationFailed)
 }
 
 /// Converts an ASN.1 DER `ECDSA-Sig-Value` (a `SEQUENCE` of two `INTEGER`s,
@@ -656,9 +788,9 @@ mod tests {
         let pem = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
         let info = SkKeyInfo::from_openssh(&pem, None).unwrap();
         assert_eq!(info.public_key, *key.public_key());
-        assert_eq!(info.application, "ssh:");
+        assert_eq!(info.application(), Some("ssh:"));
         assert_eq!(info.flags, 0x05);
-        assert_eq!(info.key_handle, b"handle-1");
+        assert_eq!(info.key_handle.as_bytes(), b"handle-1");
         assert_eq!(info.public_key.algorithm(), Algorithm::SkEd25519);
     }
 
@@ -668,10 +800,29 @@ mod tests {
         let pem = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
         let info = SkKeyInfo::from_openssh(&pem, None).unwrap();
         assert_eq!(info.public_key.algorithm(), Algorithm::SkEcdsaSha2NistP256);
-        assert_eq!(info.application, "ssh:");
+        assert_eq!(info.application(), Some("ssh:"));
         assert_eq!(info.flags, 1);
-        assert_eq!(info.key_handle, vec![0xaa; 100]);
+        assert_eq!(info.key_handle.as_bytes(), [0xaa; 100]);
         assert_eq!(SkKeyInfo::from_private_key(&key).unwrap(), info);
+    }
+
+    /// The application is the public key's, whatever it is.
+    #[test]
+    fn application_comes_from_the_public_key() {
+        let public = public::SkEd25519::new(
+            ssh_key::public::Ed25519PublicKey([7; 32]),
+            "ssh:example.org",
+        );
+        let key: PrivateKey = SkEd25519::new(public, 0, b"h".as_slice()).unwrap().into();
+        let mut info = SkKeyInfo::from_private_key(&key).unwrap();
+        assert_eq!(info.application(), Some("ssh:example.org"));
+
+        // The fields are public: a key that is not a security key has none.
+        info.public_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone();
+        assert_eq!(info.application(), None);
     }
 
     #[test]
@@ -707,7 +858,7 @@ mod tests {
         assert!(SkKeyInfo::from_openssh(&pem, Some(b"wrong")).is_err());
 
         let info = SkKeyInfo::from_openssh(&pem, Some(b"hunter2")).unwrap();
-        assert_eq!(info.key_handle, b"secret-handle");
+        assert_eq!(info.key_handle.as_bytes(), b"secret-handle");
         assert_eq!(info.flags, SK_FLAG_USER_VERIFICATION);
     }
 
@@ -718,6 +869,123 @@ mod tests {
         let shown = format!("{info:?}");
         assert!(shown.contains("redacted"), "{shown}");
         assert!(!shown.contains("222") && !shown.contains("dead"), "{shown}");
+        // The handle hides itself, wherever it ends up.
+        assert_eq!(format!("{:?}", info.key_handle), "<4 bytes redacted>");
+    }
+
+    #[test]
+    fn key_handle_conversions() {
+        let handle = SkKeyHandle::new(vec![1, 2, 3]);
+        assert_eq!(handle.as_bytes(), [1, 2, 3]);
+        assert_eq!(handle.as_ref(), [1, 2, 3]);
+        assert_eq!(handle, SkKeyHandle::from(vec![1, 2, 3]));
+        assert_eq!(handle, SkKeyHandle::from(&[1, 2, 3][..]));
+        assert_eq!(handle.clone(), handle);
+        assert_ne!(handle, SkKeyHandle::new(vec![1, 2]));
+    }
+
+    #[test]
+    fn auth_flags_must_cover_what_the_key_requires() {
+        const UP: u8 = SK_FLAG_USER_PRESENCE;
+        const UV: u8 = SK_FLAG_USER_VERIFICATION;
+        // (key flags, returned flags, the missing requirement if refused)
+        let cases: &[(u8, u8, Option<u8>)] = &[
+            (UP, 0x01, None),
+            (UP, 0x00, Some(UP)),
+            (UP, 0x04, Some(UP)), // verified, but not present
+            (UP | UV, 0x01, Some(UP | UV)),
+            (UP | UV, 0x04, Some(UP | UV)),
+            (UP | UV, 0x05, None),
+            (UV, 0x04, None),     // no-touch-required and verify-required
+            (UV, 0x01, Some(UV)),
+            (0, 0x00, None),      // no-touch-required
+            (0, 0x05, None),
+            (UP | SK_FLAG_RESIDENT, 0x01, None), // not something to report
+            (UP, 0xc5, None),     // more than was asked
+        ];
+        for &(key_flags, returned, refused) in cases {
+            let result = check_auth_flags(key_flags, returned);
+            match refused {
+                None => assert!(
+                    result.is_ok(),
+                    "key {key_flags:#04x}, returned {returned:#04x}: {result:?}"
+                ),
+                Some(required) => assert!(
+                    matches!(
+                        result,
+                        Err(SkError::AuthFlagsMissing { required: q, returned: r })
+                            if q == required && r == returned
+                    ),
+                    "key {key_flags:#04x}, returned {returned:#04x}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    /// Answers every request with the same assertion.
+    struct FixedDevice(SkAssertion);
+
+    impl SecurityKeyDevice for FixedDevice {
+        type Error = std::convert::Infallible;
+
+        async fn sign(&mut self, _req: SkSignRequest) -> Result<SkAssertion, Self::Error> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A well-formed ECDSA signature that verifies with no key is refused
+    /// here when it can be checked (`key-ecdsa`), and left to the server
+    /// when it cannot.
+    #[tokio::test]
+    async fn ecdsa_signature_is_verified_when_the_build_can() {
+        let key = sk_ecdsa_key(SK_FLAG_USER_PRESENCE, b"handle");
+        let info = SkKeyInfo::from_private_key(&key).unwrap();
+        let identity = AgentIdentity::from(info.public_key.clone());
+        let mut signer = SkSigner::new(
+            info,
+            FixedDevice(SkAssertion {
+                signature: vec![0x30, 6, 0x02, 1, 0x01, 0x02, 1, 0x01], // r = s = 1
+                auth_flags: SK_FLAG_USER_PRESENCE,
+                counter: 1,
+            }),
+        );
+        let result = signer.auth_sign(&identity, None, b"data".to_vec()).await;
+        if cfg!(feature = "key-ecdsa") {
+            assert!(
+                matches!(
+                    result,
+                    Err(SkAuthError::Signature(SkError::VerificationFailed))
+                ),
+                "{result:?}"
+            );
+        } else {
+            let signed = result.unwrap();
+            assert!(signed.starts_with(b"data") && signed.len() > 4);
+        }
+    }
+
+    /// A configured key that is not a security key (possible, as the fields
+    /// are public) is refused before the device is asked: the device's
+    /// answer here would otherwise be an `InvalidSignature`.
+    #[tokio::test]
+    async fn a_key_that_is_not_a_security_key_is_refused() {
+        let key = sk_ed25519_key(SK_FLAG_USER_PRESENCE, b"handle");
+        let mut info = SkKeyInfo::from_private_key(&key).unwrap();
+        info.public_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone();
+        let identity = AgentIdentity::from(info.public_key.clone());
+        let mut signer = SkSigner::new(
+            info,
+            FixedDevice(SkAssertion {
+                signature: Vec::new(),
+                auth_flags: SK_FLAG_USER_PRESENCE,
+                counter: 0,
+            }),
+        );
+        let result = signer.auth_sign(&identity, None, b"data".to_vec()).await;
+        assert!(matches!(result, Err(SkAuthError::KeyMismatch)), "{result:?}");
     }
 
     #[test]

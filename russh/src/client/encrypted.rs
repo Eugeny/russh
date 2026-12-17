@@ -19,6 +19,7 @@ use bytes::Bytes;
 use log::{debug, error, info, trace, warn};
 use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{Algorithm, PublicKey, Signature};
+use tokio::sync::oneshot;
 
 use super::IncomingSshPacket;
 use crate::auth::AuthRequest;
@@ -308,27 +309,28 @@ impl Session {
                                     let len = self.common.buffer.len();
                                     let buf = std::mem::take(&mut self.common.buffer);
 
+                                    let (reply, signed) = oneshot::channel();
                                     self.sender
                                         .send(Reply::SignRequest {
                                             key: key.clone(),
                                             data: buf,
+                                            reply,
                                         })
                                         .map_err(|_| crate::Error::SendError)?;
-                                    self.common.buffer = loop {
-                                        match self.receiver.recv().await {
-                                            Some(Msg::Signed { data }) => break data[..].to_vec(),
-                                            // The signer could not sign. Leave the PK_OK
-                                            // unanswered, as OpenSSH does when it cannot
-                                            // sign: the server keeps waiting for a userauth
-                                            // request and the next one (any method) replaces
-                                            // this attempt. Going back to the main loop is
-                                            // what lets that next request through.
-                                            Some(Msg::SignFailed) => {
-                                                debug!("signer failed, abandoning the request");
-                                                return Ok(());
-                                            }
-                                            None => return Err(crate::Error::RecvError.into()),
-                                            _ => {}
+                                    self.common.buffer = match signed.await {
+                                        Ok(data) => data,
+                                        // No signature is coming: the signer could not
+                                        // sign, the future driving it was dropped, or
+                                        // the handle is gone. Leave the PK_OK
+                                        // unanswered, as OpenSSH does when it cannot
+                                        // sign: the server keeps waiting for a userauth
+                                        // request and the next one (any method) replaces
+                                        // this attempt. Going back to the main loop is
+                                        // what lets that next request through (and what
+                                        // notices a dropped handle).
+                                        Err(_) => {
+                                            debug!("no signature, abandoning the request");
+                                            return Ok(());
                                         }
                                     };
                                     if self.common.buffer.len() != len {
@@ -351,23 +353,21 @@ impl Session {
                                     let len = self.common.buffer.len();
                                     let buf = std::mem::take(&mut self.common.buffer);
 
+                                    let (reply, signed) = oneshot::channel();
                                     self.sender
                                         .send(Reply::SignRequestCert {
                                             cert: cert.clone(),
                                             hash_alg,
                                             data: buf,
+                                            reply,
                                         })
                                         .map_err(|_| crate::Error::SendError)?;
-                                    self.common.buffer = loop {
-                                        match self.receiver.recv().await {
-                                            Some(Msg::Signed { data }) => break data,
-                                            // See the public key case above.
-                                            Some(Msg::SignFailed) => {
-                                                debug!("signer failed, abandoning the request");
-                                                return Ok(());
-                                            }
-                                            None => return Err(crate::Error::RecvError.into()),
-                                            _ => {}
+                                    self.common.buffer = match signed.await {
+                                        Ok(data) => data,
+                                        // See the public key case above.
+                                        Err(_) => {
+                                            debug!("no signature, abandoning the request");
+                                            return Ok(());
                                         }
                                     };
                                     if self.common.buffer.len() != len {

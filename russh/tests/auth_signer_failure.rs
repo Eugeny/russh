@@ -68,6 +68,25 @@ impl Signer for RefusingSigner {
     }
 }
 
+/// Never answers, like a hardware key nobody touches; says when it was asked.
+struct HangingSigner {
+    asked: Arc<tokio::sync::Notify>,
+}
+
+impl Signer for HangingSigner {
+    type Error = NoSignature;
+
+    async fn auth_sign(
+        &mut self,
+        _key: &AgentIdentity,
+        _hash_alg: Option<HashAlg>,
+        _to_sign: Vec<u8>,
+    ) -> Result<Vec<u8>, Self::Error> {
+        self.asked.notify_one();
+        std::future::pending().await
+    }
+}
+
 fn random_key() -> Arc<PrivateKey> {
     Arc::new(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap())
 }
@@ -150,11 +169,7 @@ async fn publickey_signer_failure_leaves_the_session_usable() {
     assert_session_usable(&mut session, key).await;
 }
 
-#[tokio::test]
-async fn certificate_signer_failure_leaves_the_session_usable() {
-    let mut session = connect().await;
-    let key = random_key();
-
+fn user_certificate(key: &PrivateKey) -> ssh_key::Certificate {
     let ca = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -169,7 +184,14 @@ async fn certificate_signer_failure_leaves_the_session_usable() {
     .unwrap();
     builder.cert_type(CertType::User).unwrap();
     builder.valid_principal("alice").unwrap();
-    let cert = builder.sign(&ca).unwrap();
+    builder.sign(&ca).unwrap()
+}
+
+#[tokio::test]
+async fn certificate_signer_failure_leaves_the_session_usable() {
+    let mut session = connect().await;
+    let key = random_key();
+    let cert = user_certificate(&key);
 
     let err = session
         .authenticate_certificate_with("alice", cert, None, &mut RefusingSigner)
@@ -179,6 +201,63 @@ async fn certificate_signer_failure_leaves_the_session_usable() {
         matches!(err, NoSignature::Refused),
         "unexpected error: {err:?}"
     );
+
+    assert_session_usable(&mut session, key).await;
+}
+
+/// Polls `auth` until the signer has been asked, then drops it: what a caller
+/// does when it gives up on a signer that takes too long (a timeout, a
+/// cancelled prompt).
+async fn drop_once_the_signer_is_asked<T: std::fmt::Debug>(
+    auth: impl Future<Output = T>,
+    asked: &tokio::sync::Notify,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = auth => panic!("the authentication returned: {result:?}"),
+            () = asked.notified() => {}
+        }
+    })
+    .await
+    .expect("the signer was never asked");
+}
+
+/// The caller drops the authentication future while the signer is pending:
+/// nothing tells the session through the handle, yet it must not keep waiting
+/// for the signature.
+#[tokio::test]
+async fn dropping_publickey_auth_mid_sign_leaves_the_session_usable() {
+    let mut session = connect().await;
+    let key = random_key();
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let mut signer = HangingSigner {
+        asked: asked.clone(),
+    };
+
+    drop_once_the_signer_is_asked(
+        session.authenticate_publickey_with("alice", key.public_key().clone(), None, &mut signer),
+        &asked,
+    )
+    .await;
+
+    assert_session_usable(&mut session, key).await;
+}
+
+#[tokio::test]
+async fn dropping_certificate_auth_mid_sign_leaves_the_session_usable() {
+    let mut session = connect().await;
+    let key = random_key();
+    let cert = user_certificate(&key);
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let mut signer = HangingSigner {
+        asked: asked.clone(),
+    };
+
+    drop_once_the_signer_is_asked(
+        session.authenticate_certificate_with("alice", cert, None, &mut signer),
+        &asked,
+    )
+    .await;
 
     assert_session_usable(&mut session, key).await;
 }

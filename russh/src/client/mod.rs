@@ -121,14 +121,20 @@ enum Reply {
         proceed_with_methods: MethodSet,
         partial_success: bool,
     },
+    /// The session waits for the signed data on `reply`. Dropping `reply`
+    /// without sending (the signer failed, or the future driving it was
+    /// dropped) tells the session that no signature is coming.
     SignRequest {
         key: ssh_key::PublicKey,
         data: Vec<u8>,
+        reply: oneshot::Sender<Vec<u8>>,
     },
+    /// See [`Reply::SignRequest`].
     SignRequestCert {
         cert: Certificate,
         hash_alg: Option<HashAlg>,
         data: Vec<u8>,
+        reply: oneshot::Sender<Vec<u8>>,
     },
     AuthInfoRequest {
         name: String,
@@ -168,13 +174,14 @@ pub enum Msg {
     AuthGssapiExchangeComplete {
         token: Option<Vec<u8>>,
     },
+    /// No longer sent: the signature of a [`Signer`][auth::Signer] now goes
+    /// back to the session on a channel of its own. Kept for compatibility.
     Signed {
         data: Vec<u8>,
     },
-    /// The [`Signer`][auth::Signer] could not produce the signature the
-    /// session is waiting for after a `SSH_MSG_USERAUTH_PK_OK`. The session
-    /// abandons that attempt and goes back to its main loop, so the next
-    /// authentication request gets through.
+    /// No longer sent: a [`Signer`][auth::Signer] that cannot sign (or whose
+    /// future is dropped) is now noticed by the session without a message.
+    /// Kept for compatibility.
     SignFailed,
     ChannelOpenSession {
         channel_ref: ChannelRef,
@@ -450,16 +457,6 @@ impl<H: Handler> Handle<H> {
         }
     }
 
-    /// Tells the session that the [`Signer`][auth::Signer] could not produce
-    /// the signature it is waiting for. Without this the session keeps waiting
-    /// for `Msg::Signed` and ignores everything else sent to it, so no later
-    /// authentication attempt on this handle would get through.
-    async fn abandon_sign_request(&mut self) {
-        // A send error means the session is gone; the signer's error is still
-        // the one the caller needs.
-        let _ = self.sender.send(Msg::SignFailed).await;
-    }
-
     async fn wait_recv_reply(&mut self) -> Result<AuthResult, crate::Error> {
         loop {
             match self.receiver.recv().await {
@@ -557,7 +554,8 @@ impl<H: Handler> Handle<H> {
     /// If the signer fails (for example an agent that does not hold the key,
     /// or declines to sign), its error is returned and the attempt is
     /// abandoned. The handle stays usable: another authentication method can
-    /// be tried on it.
+    /// be tried on it. Dropping the returned future while the signer is
+    /// pending (for example on a timeout) abandons the attempt the same way.
     pub async fn authenticate_publickey_with<U: Into<String>, S: auth::Signer>(
         &mut self,
         user: U,
@@ -590,16 +588,13 @@ impl<H: Handler> Handle<H> {
                         partial_success,
                     });
                 }
-                Some(Reply::SignRequest { key, data }) => {
-                    let data = signer.auth_sign(&key.into(), hash_alg, data).await;
-                    let data = match data {
-                        Ok(data) => data,
-                        Err(e) => {
-                            self.abandon_sign_request().await;
-                            return Err(e);
-                        }
-                    };
-                    if self.sender.send(Msg::Signed { data }).await.is_err() {
+                Some(Reply::SignRequest { key, data, reply }) => {
+                    // The session waits on `reply`. An error here, or this
+                    // future being dropped while the signer is pending, drops
+                    // `reply`, which is what tells the session to abandon the
+                    // attempt and go back to its main loop.
+                    let data = signer.auth_sign(&key.into(), hash_alg, data).await?;
+                    if reply.send(data).is_err() {
                         return Err((crate::SendError {}).into());
                     }
                 }
@@ -700,9 +695,10 @@ impl<H: Handler> Handle<H> {
     ///
     /// For RSA certificates, you can specify the hash algorithm to use.
     ///
-    /// If the signer fails, its error is returned and the attempt is
-    /// abandoned; the handle stays usable for further authentication attempts,
-    /// as with [`Handle::authenticate_publickey_with`].
+    /// If the signer fails, or the returned future is dropped while the signer
+    /// is pending, the attempt is abandoned; the handle stays usable for
+    /// further authentication attempts, as with
+    /// [`Handle::authenticate_publickey_with`].
     pub async fn authenticate_certificate_with<U: Into<String>, S: auth::Signer>(
         &mut self,
         user: U,
@@ -739,16 +735,11 @@ impl<H: Handler> Handle<H> {
                     cert,
                     hash_alg,
                     data,
+                    reply,
                 }) => {
-                    let data = signer.auth_sign(&cert.into(), hash_alg, data).await;
-                    let data = match data {
-                        Ok(data) => data,
-                        Err(e) => {
-                            self.abandon_sign_request().await;
-                            return Err(e);
-                        }
-                    };
-                    if self.sender.send(Msg::Signed { data }).await.is_err() {
+                    // See `authenticate_publickey_with` for what `reply` does.
+                    let data = signer.auth_sign(&cert.into(), hash_alg, data).await?;
+                    if reply.send(data).is_err() {
                         return Err((crate::SendError {}).into());
                     }
                 }
