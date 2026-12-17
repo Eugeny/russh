@@ -112,6 +112,8 @@ Russh aims for broad interoperability, so it supports both algorithms currently 
 - `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` - `key-ecdsa`
 - `rsa-sha2-256`, `rsa-sha2-512` - `key-rsa`
 - `ssh-rsa` (SHA-1) - `key-rsa`
+- `sk-ssh-ed25519@openssh.com` (FIDO security keys, public-key authentication only)
+- `sk-ecdsa-sha2-nistp256@openssh.com` (FIDO security keys, public-key authentication only) - `key-ecdsa`
 - OpenSSH certificates
 
 **Legacy**
