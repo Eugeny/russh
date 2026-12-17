@@ -1186,6 +1186,25 @@ pub(crate) mod raw_no_crypto {
         session
     }
 
+    /// As OpenSSH, the server takes part in a further key exchange only once
+    /// the client is authenticated.
+    #[tokio::test]
+    async fn a_rekey_starts_after_the_authentication() {
+        let mut session =
+            RawSession::connect_without_kex_with_config(stalled_rekey_server_config()).await;
+        raw_client_no_crypto_kex(&mut session.stream).await.unwrap();
+        let kexinit = kexinit_payload("curve25519-sha256");
+        for _ in 0..3 {
+            session.send_packet(&kexinit).await.unwrap();
+            let answer = read_packet(&mut session.stream).await.unwrap();
+            assert_eq!(answer.first(), Some(&crate::msg::UNIMPLEMENTED));
+        }
+        session.auth_none().await.unwrap();
+        session.send_packet(&kexinit).await.unwrap();
+        let answer = read_packet(&mut session.stream).await.unwrap();
+        assert_eq!(answer.first(), Some(&MSG_KEXINIT));
+    }
+
     /// A peer that starts a rekey and then sends channel traffic instead of
     /// finishing it is cut off before the request is looked at. RFC 4253 s7.1
     /// forbids non-transport messages after KEXINIT, and honouring them let a
