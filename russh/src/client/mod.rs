@@ -2319,6 +2319,117 @@ mod tests {
         assert!(replies.try_recv().is_err());
     }
 
+    /// A session whose outstanding auth request is a public-key probe that
+    /// an external signer has to finish.
+    fn future_publickey_session() -> (
+        Session,
+        tokio::sync::mpsc::Sender<Msg>,
+        tokio::sync::mpsc::UnboundedReceiver<Reply>,
+        ssh_key::PublicKey,
+    ) {
+        let (mut session, sender, replies) = keyboard_interactive_session();
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone();
+        session.common.auth_method = Some(Method::FuturePublicKey {
+            key: key.clone(),
+            hash_alg: None,
+        });
+        session.common.encrypted.as_mut().unwrap().state =
+            EncryptedState::WaitingAuthRequest(AuthRequest::new(&Method::FuturePublicKey {
+                key: key.clone(),
+                hash_alg: None,
+            }));
+        session.pending_auth_requests = 1;
+        (session, sender, replies, key)
+    }
+
+    fn userauth_pk_ok() -> Vec<u8> {
+        let mut packet = vec![msg::USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK];
+        "ssh-ed25519".encode(&mut packet).unwrap();
+        b"key".as_slice().encode(&mut packet).unwrap();
+        packet
+    }
+
+    fn userauth_failure() -> Vec<u8> {
+        let mut packet = vec![msg::USERAUTH_FAILURE];
+        "password".encode(&mut packet).unwrap();
+        0u8.encode(&mut packet).unwrap();
+        packet
+    }
+
+    /// Drives the session until it asks for a signature, then drops the
+    /// reply so the attempt is abandoned.
+    async fn abandon_publickey_signature(
+        session: &mut Session,
+        replies: &mut tokio::sync::mpsc::UnboundedReceiver<Reply>,
+    ) {
+        let packet = userauth_pk_ok();
+        let mut handler = TestHandler;
+        let mut processing = std::pin::pin!(session.process_packet(&mut handler, &packet));
+        let reply = loop {
+            tokio::select! {
+                result = processing.as_mut() => {
+                    panic!("session finished before the sign request: {result:?}");
+                }
+                reply = replies.recv() => break reply.expect("sign request"),
+            }
+        };
+        let Reply::SignRequest { reply: signed, .. } = reply else {
+            panic!("expected a sign request");
+        };
+        drop(signed);
+        processing.await.expect("abandoned attempt");
+    }
+
+    #[tokio::test]
+    async fn abandoned_signature_rejects_a_stray_failure() {
+        let (mut session, _sender, mut replies, _key) = future_publickey_session();
+        abandon_publickey_signature(&mut session, &mut replies).await;
+        assert_eq!(session.pending_auth_requests, 0);
+
+        // The probe was answered by PK_OK. A failure now answers nothing,
+        // so it must not sit on the reply queue for the next attempt.
+        assert!(matches!(
+            session
+                .process_packet(&mut TestHandler, &userauth_failure())
+                .await,
+            Err(crate::Error::Inconsistent)
+        ));
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn abandoned_signature_counts_the_next_attempt_once() {
+        let (mut session, _sender, mut replies, _key) = future_publickey_session();
+        abandon_publickey_signature(&mut session, &mut replies).await;
+
+        assert!(session
+            .write_auth_request_if_needed(
+                "alice",
+                Method::Password {
+                    password: "secret".into(),
+                },
+            )
+            .unwrap());
+        assert_eq!(session.pending_auth_requests, 1);
+
+        session
+            .process_packet(&mut TestHandler, &userauth_failure())
+            .await
+            .unwrap();
+        assert_eq!(session.pending_auth_requests, 0);
+        assert!(matches!(replies.try_recv(), Ok(Reply::AuthFailure { .. })));
+
+        assert!(matches!(
+            session
+                .process_packet(&mut TestHandler, &userauth_failure())
+                .await,
+            Err(crate::Error::Inconsistent)
+        ));
+    }
+
     #[tokio::test]
     async fn third_ext_info_is_rejected() {
         let (mut session, _sender, _reply) = keyboard_interactive_session();

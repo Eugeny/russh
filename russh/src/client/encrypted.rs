@@ -327,9 +327,17 @@ impl Session {
                                         // request and the next one (any method) replaces
                                         // this attempt. Going back to the main loop is
                                         // what lets that next request through (and what
-                                        // notices a dropped handle).
+                                        // notices a dropped handle). The probe already
+                                        // counted as a pending request and PK_OK is not
+                                        // a success or a failure, so the count has to
+                                        // drop here: otherwise one stray failure is
+                                        // accepted and reported as a later attempt.
                                         Err(_) => {
                                             debug!("no signature, abandoning the request");
+                                            self.pending_auth_requests = self
+                                                .pending_auth_requests
+                                                .checked_sub(1)
+                                                .ok_or(crate::Error::Inconsistent)?;
                                             return Ok(());
                                         }
                                     };
@@ -367,6 +375,10 @@ impl Session {
                                         // See the public key case above.
                                         Err(_) => {
                                             debug!("no signature, abandoning the request");
+                                            self.pending_auth_requests = self
+                                                .pending_auth_requests
+                                                .checked_sub(1)
+                                                .ok_or(crate::Error::Inconsistent)?;
                                             return Ok(());
                                         }
                                     };
