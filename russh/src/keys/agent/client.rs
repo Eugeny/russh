@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{AgentIdentity, AgentSessionBinding, Constraint, msg};
 use crate::CryptoVec;
-use crate::helpers::EncodedExt;
+use crate::helpers::{EncodedExt, append_signature_blob};
 use crate::keys::{Error, key};
 
 pub trait AgentStream: AsyncRead + AsyncWrite {}
@@ -482,16 +482,14 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         let t = String::decode(&mut resp)?;
         if (hash == 2 && t == "rsa-sha2-256") || (hash == 4 && t == "rsa-sha2-512") || hash == 0 {
             let sig = Bytes::decode(&mut resp)?;
-            let is_sk_signature = t.starts_with("sk-");
-            (t.len() + sig.len() + 8 + if is_sk_signature { 5 } else { 0 }).encode(data)?;
-            t.encode(data)?;
-            sig.encode(data)?;
-            if is_sk_signature {
+            let sk_tail = if t.starts_with("sk-") {
                 let flags = u8::decode(&mut resp)?;
                 let counter = u32::decode(&mut resp)?;
-                flags.encode(data)?;
-                counter.encode(data)?;
-            }
+                Some((flags, counter))
+            } else {
+                None
+            };
+            append_signature_blob(data, &t, &sig, sk_tail)?;
             Ok(())
         } else {
             error!("unexpected agent signature type: {t:?}");
@@ -628,7 +626,10 @@ mod tests {
     use byteorder::{BigEndian, ByteOrder};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{msg, AgentClient, MAX_AGENT_FRAME_LEN};
+    use ssh_encoding::Encode;
+    use ssh_key::Algorithm;
+
+    use super::{msg, AgentClient, AgentIdentity, MAX_AGENT_FRAME_LEN};
     use crate::keys::Error;
 
     /// Runs `op` against an agent that answers every request with `reply`.
@@ -659,6 +660,58 @@ mod tests {
             let mut client = AgentClient::connect(reader);
             op(&mut client).await
         })
+    }
+
+    /// The agent's answer for `alg` is relayed with the length prefix and,
+    /// for `sk-*` signatures, the flags and counter (PR #701).
+    fn signed_data_for(alg: &str, sig: &[u8], tail: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut blob = Vec::new();
+        alg.encode(&mut blob).unwrap();
+        sig.encode(&mut blob).unwrap();
+        blob.extend_from_slice(tail);
+        let mut reply = vec![msg::SIGN_RESPONSE];
+        blob.as_slice().encode(&mut reply).unwrap();
+
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+        let out = with_reply(reply, |c| {
+            Box::pin(async move {
+                let key = ssh_key::PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+                    .unwrap()
+                    .public_key()
+                    .clone();
+                let identity = AgentIdentity::PublicKey {
+                    key,
+                    comment: String::new(),
+                };
+                c.sign_request(&identity, None, b"prefix".to_vec()).await
+            })
+        })
+        .unwrap();
+        (out, blob)
+    }
+
+    #[test]
+    fn sk_signature_keeps_flags_and_counter() {
+        let sig = [0x5a; 64];
+        let (out, blob) = signed_data_for(
+            "sk-ssh-ed25519@openssh.com",
+            &sig,
+            &[0x05, 0x01, 0x02, 0x03, 0x04],
+        );
+        let mut expected = b"prefix".to_vec();
+        expected.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&blob);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn plain_signature_has_no_flags_and_counter() {
+        let sig = [0x5a; 64];
+        let (out, blob) = signed_data_for("ssh-ed25519", &sig, &[]);
+        let mut expected = b"prefix".to_vec();
+        expected.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&blob);
+        assert_eq!(out, expected);
     }
 
     #[test]
