@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Memory::{
@@ -28,12 +29,30 @@ static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
 /// VirtualLock/VirtualUnlock on the first lock / last unlock.
 static LOCKED_PAGES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
-/// Maximum number of pages this library will lock.
+/// Default maximum number of pages this library will lock.
 ///
 /// Crypto key material is small (typically 32-256 bytes per buffer). This
 /// cap prevents unbounded working set growth from exhausting physical RAM.
 /// 256 pages = 1 MiB on 4 KiB page systems.
-const MAX_LOCKED_PAGES: usize = 256;
+pub const DEFAULT_MAX_LOCKED_PAGES: usize = 256;
+
+/// Maximum number of pages this library will lock, set with
+/// [`set_max_locked_pages`]. Buffers live all over the heap, so every
+/// concurrent connection holds pages of its own: a server with hundreds of
+/// sessions outgrows the default.
+static MAX_LOCKED_PAGES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_LOCKED_PAGES);
+
+/// Set the maximum number of pages this library will lock.
+///
+/// Pages already locked stay locked; a lower cap only stops new ones.
+pub fn set_max_locked_pages(pages: usize) {
+    MAX_LOCKED_PAGES.store(pages, Ordering::Relaxed);
+}
+
+/// The current maximum number of pages this library will lock.
+pub fn max_locked_pages() -> usize {
+    MAX_LOCKED_PAGES.load(Ordering::Relaxed)
+}
 
 /// Win32 ERROR_WORKING_SET_QUOTA: the process minimum working set is too
 /// small for VirtualLock to pin the requested page.
@@ -130,9 +149,10 @@ fn lock_page(
     current_locked_count: usize,
     page_size: usize,
 ) -> Result<(), MemoryLockError> {
-    if current_locked_count >= MAX_LOCKED_PAGES {
+    let max = max_locked_pages();
+    if current_locked_count >= max {
         return Err(MemoryLockError::new(format!(
-            "VirtualLock: locked page limit reached ({MAX_LOCKED_PAGES} pages)"
+            "VirtualLock: locked page limit reached ({max} pages, see set_max_locked_pages)"
         )));
     }
 
@@ -261,6 +281,18 @@ fn get_page_range(ptr: *const u8, len: usize, page_size: usize) -> std::ops::Ran
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- Locked page limit ---------------------------------------------------
+
+    #[test]
+    fn locked_page_limit_is_settable() {
+        assert_eq!(max_locked_pages(), DEFAULT_MAX_LOCKED_PAGES);
+        set_max_locked_pages(4096);
+        assert_eq!(max_locked_pages(), 4096);
+        // Past the cap a lock is refused before VirtualLock is asked.
+        assert!(lock_page(0, 4096, 4096).is_err());
+        set_max_locked_pages(DEFAULT_MAX_LOCKED_PAGES);
+    }
 
     // -- Page range arithmetic -----------------------------------------------
 

@@ -18,7 +18,9 @@ pub use unix::{mlock, munlock};
 #[cfg(any(target_arch = "wasm32", target_os = "motor"))]
 pub use wasm::{mlock, munlock};
 #[cfg(windows)]
-pub use windows::{mlock, munlock};
+pub use windows::{
+    DEFAULT_MAX_LOCKED_PAGES, max_locked_pages, mlock, munlock, set_max_locked_pages,
+};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "motor")))]
 mod error {

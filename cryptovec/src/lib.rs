@@ -27,5 +27,16 @@ pub use cryptovec::CryptoVec;
 // Platform-specific modules
 mod platform;
 
+/// Windows only: the cap on memory pages locked with `VirtualLock` at once.
+///
+/// Locking keeps key material out of the page file. Every concurrent
+/// connection holds pages of its own, so a server with hundreds of sessions
+/// can reach the default cap ([`DEFAULT_MAX_LOCKED_PAGES`], 1 MiB with 4 KiB
+/// pages); past it, new buffers are left unlocked and a warning is logged
+/// once. Raise it early, before connections are accepted. Unix has no such
+/// cap of its own (`RLIMIT_MEMLOCK` applies instead).
+#[cfg(windows)]
+pub use platform::{DEFAULT_MAX_LOCKED_PAGES, max_locked_pages, set_max_locked_pages};
+
 #[cfg(feature = "ssh-encoding")]
 mod ssh;
