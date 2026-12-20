@@ -28,6 +28,7 @@ use ssh_key::{PublicKey, Signature};
 use tokio::time::Instant;
 
 use super::*;
+use crate::channels::OpenReplyOutcome;
 use crate::helpers::{AlgorithmExt, NameList};
 use crate::map_err;
 use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
@@ -1562,6 +1563,9 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
+                if self.common.is_locally_closed(channel_num) {
+                    return Ok(());
+                }
 
                 let ext = if msg == msg::CHANNEL_DATA {
                     None
@@ -1660,14 +1664,15 @@ impl Session {
                 };
 
                 if let Some(channel) = self.channels.get(&local_id) {
-                    channel
-                        .send(ChannelMsg::Open {
-                            id: local_id,
-                            max_packet_size: msg.maximum_packet_size,
-                            window_size: msg.initial_window_size,
-                        })
-                        .await
-                        .unwrap_or(());
+                    let opened = ChannelMsg::Open {
+                        id: local_id,
+                        max_packet_size: msg.maximum_packet_size,
+                        window_size: msg.initial_window_size,
+                    };
+                    if channel.send_open_reply(opened).await == OpenReplyOutcome::Cancelled {
+                        self.close(local_id)?;
+                        return Ok(());
+                    }
                 } else {
                     error!("no channel for id {local_id:?}");
                 }
@@ -2032,10 +2037,9 @@ impl Session {
                 }
 
                 if let Some(channel_sender) = self.channels.remove(&channel_num) {
-                    channel_sender
-                        .send(ChannelMsg::OpenFailure(reason))
-                        .await
-                        .map_err(|_| crate::Error::SendError)?;
+                    let _ = channel_sender
+                        .send_open_reply(ChannelMsg::OpenFailure(reason))
+                        .await;
                 }
 
                 Ok(())
@@ -2137,6 +2141,7 @@ impl Session {
             recipient_maximum_packet_size: msg.recipient_maximum_packet_size,
             sender_maximum_packet_size: self.common.config.maximum_packet_size,
             confirmed: true,
+            locally_closed: false,
             wants_reply: false,
             pending_data: std::collections::VecDeque::new(),
             pending_eof: false,

@@ -1,9 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{Receiver, Sender};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender};
+use tokio::sync::{oneshot, Mutex, Notify};
 
 use crate::{ChannelId, ChannelOpenFailure, Error, Pty, Sig};
 
@@ -11,6 +12,7 @@ pub mod io;
 
 mod channel_ref;
 pub use channel_ref::ChannelRef;
+pub(crate) use channel_ref::OpenReplyOutcome;
 
 mod channel_stream;
 pub use channel_stream::ChannelStream;
@@ -117,6 +119,7 @@ pub enum ChannelMsg {
 pub(crate) struct WindowSizeRef {
     value: Arc<Mutex<u32>>,
     notifier: Arc<Notify>,
+    closed: Arc<AtomicBool>,
 }
 
 impl WindowSizeRef {
@@ -125,6 +128,7 @@ impl WindowSizeRef {
         Self {
             value: Arc::new(Mutex::new(initial)),
             notifier,
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -135,8 +139,13 @@ impl WindowSizeRef {
         self.notifier.notify_one();
     }
 
-    pub(crate) fn subscribe(&self) -> Arc<Notify> {
-        Arc::clone(&self.notifier)
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notifier.notify_waiters();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 }
 
@@ -145,6 +154,9 @@ impl WindowSizeRef {
 /// Allows you to read from a channel without borrowing the session
 pub struct ChannelReadHalf {
     pub(crate) receiver: Receiver<ChannelMsg>,
+    // Keep EOF across temporary AsyncRead adapters without closing the message
+    // receiver: ExitStatus and Close may still arrive after EOF.
+    pub(crate) eof_seen: bool,
 }
 
 impl std::fmt::Debug for ChannelReadHalf {
@@ -156,7 +168,15 @@ impl std::fmt::Debug for ChannelReadHalf {
 impl ChannelReadHalf {
     /// Awaits an incoming [`ChannelMsg`], this method returns [`None`] if the channel has been closed.
     pub async fn wait(&mut self) -> Option<ChannelMsg> {
-        self.receiver.recv().await
+        let message = self.receiver.recv().await;
+        if matches!(message, Some(ChannelMsg::Eof)) {
+            self.eof_seen = true;
+        }
+        message
+    }
+
+    pub(crate) fn close_inbound(&mut self) {
+        self.receiver.close();
     }
 
     /// Make a reader for the [`Channel`] to receive [`ChannelMsg::Data`]
@@ -367,6 +387,12 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         }
         loop {
             let mut window_size = self.window_size.value.lock().await;
+            let notified = self.window_size.notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.window_size.is_closed() {
+                return Err(Error::SendError);
+            }
             let writable = (self.max_packet_size as usize)
                 .min(*window_size as usize)
                 .min(remaining);
@@ -377,7 +403,6 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
                 }
                 return Ok(writable);
             }
-            let notified = self.window_size.notifier.notified();
             drop(window_size);
             notified.await;
         }
@@ -436,8 +461,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         io::ChannelTx::new(
             self.sender.clone(),
             self.id,
-            self.window_size.value.clone(),
-            self.window_size.subscribe(),
+            self.window_size.clone(),
             self.max_packet_size,
             ext,
         )
@@ -450,6 +474,27 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
 pub struct Channel<Send: From<(ChannelId, ChannelMsg)>> {
     pub(crate) read_half: ChannelReadHalf,
     pub(crate) write_half: ChannelWriteHalf<Send>,
+}
+
+struct PendingOpenGuard<S: From<(ChannelId, ChannelMsg)>> {
+    open_rx: Option<oneshot::Receiver<ChannelMsg>>,
+    priority_sender: UnboundedSender<S>,
+    confirmed_channel: Option<ChannelId>,
+}
+
+impl<S: From<(ChannelId, ChannelMsg)>> Drop for PendingOpenGuard<S> {
+    fn drop(&mut self) {
+        if let Some(id) = self.confirmed_channel {
+            let _ = self.priority_sender.send((id, ChannelMsg::Close).into());
+            return;
+        }
+        if let Some(open_rx) = self.open_rx.as_mut() {
+            open_rx.close();
+            if let Ok(ChannelMsg::Open { id, .. }) = open_rx.try_recv() {
+                let _ = self.priority_sender.send((id, ChannelMsg::Close).into());
+            }
+        }
+    }
 }
 
 impl<T: From<(ChannelId, ChannelMsg)>> std::fmt::Debug for Channel<T> {
@@ -470,24 +515,63 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
     ) -> (Self, ChannelRef) {
         let (tx, rx) = tokio::sync::mpsc::channel(channel_buffer_size);
         let window_size = WindowSizeRef::new(window_size);
-        let read_half = ChannelReadHalf { receiver: rx };
+        let read_half = ChannelReadHalf { receiver: rx, eof_seen: false };
         let write_half = ChannelWriteHalf {
             id,
             sender,
             max_packet_size,
             window_size: window_size.clone(),
         };
+        let mut channel_ref = ChannelRef::new(tx);
+        channel_ref.window_size = window_size;
 
         (
             Self {
                 write_half,
                 read_half,
             },
-            ChannelRef {
-                sender: tx,
-                window_size,
-            },
+            channel_ref,
         )
+    }
+
+    pub(crate) async fn wait_for_open(
+        read_half: ChannelReadHalf,
+        open_rx: oneshot::Receiver<ChannelMsg>,
+        sender: &Sender<S>,
+        priority_sender: UnboundedSender<S>,
+        window_size: WindowSizeRef,
+    ) -> Result<Self, Error> {
+        let mut guard = PendingOpenGuard {
+            open_rx: Some(open_rx),
+            priority_sender,
+            confirmed_channel: None,
+        };
+        #[allow(clippy::expect_used)] // The receiver is present until the guard is disarmed below.
+        let opened = guard.open_rx.as_mut().expect("open_rx present").await.ok();
+        guard.open_rx = None;
+        match opened {
+            Some(ChannelMsg::Open {
+                id,
+                max_packet_size,
+                window_size: initial_window_size,
+            }) => {
+                guard.confirmed_channel = Some(id);
+                window_size.grow(initial_window_size).await;
+                guard.confirmed_channel = None;
+                Ok(Self {
+                    read_half,
+                    write_half: ChannelWriteHalf {
+                        id,
+                        sender: sender.clone(),
+                        max_packet_size,
+                        window_size,
+                    },
+                })
+            }
+            Some(ChannelMsg::OpenFailure(reason)) => Err(Error::ChannelOpenFailure(reason)),
+            None => Err(Error::Disconnect),
+            _ => Err(Error::Inconsistent),
+        }
     }
 
     /// Returns the min between the maximum packet size and the
@@ -665,12 +749,11 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
             io::ChannelTx::new(
                 self.write_half.sender.clone(),
                 self.write_half.id,
-                self.write_half.window_size.value.clone(),
-                self.write_half.window_size.subscribe(),
+                self.write_half.window_size.clone(),
                 self.write_half.max_packet_size,
                 None,
             ),
-            io::ChannelRx::new(io::ChannelCloseOnDrop(self), None),
+            io::ChannelRx::new_close_on_eof(io::ChannelCloseOnDrop(self), None),
         )
     }
 
@@ -704,6 +787,91 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn pending_open_guard_closes_already_queued_confirmation() {
+        let (open_tx, open_rx) = oneshot::channel();
+        let (priority_sender, mut priority_receiver) = mpsc::unbounded_channel();
+        let guard = PendingOpenGuard::<(ChannelId, ChannelMsg)> {
+            open_rx: Some(open_rx),
+            priority_sender,
+            confirmed_channel: None,
+        };
+        assert!(open_tx
+            .send(ChannelMsg::Open {
+                id: ChannelId(42),
+                max_packet_size: 1024,
+                window_size: 1024,
+            })
+            .is_ok());
+
+        drop(guard);
+
+        assert!(matches!(
+            priority_receiver.try_recv(),
+            Ok((ChannelId(42), ChannelMsg::Close))
+        ));
+        assert!(priority_receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_open_guard_closes_confirmation_while_window_is_locked() {
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(1);
+        let window_size = channel_ref.window_size().clone();
+        let window_lock = window_size.value.lock().await;
+        let (sender, _receiver) = mpsc::channel(1);
+        let (priority_sender, mut priority_receiver) = mpsc::unbounded_channel();
+        assert_eq!(
+            channel_ref
+                .send_open_reply(ChannelMsg::Open {
+                    id: ChannelId(43),
+                    max_packet_size: 1024,
+                    window_size: 1024,
+                })
+                .await,
+            OpenReplyOutcome::Delivered
+        );
+        let mut opening = Box::pin(Channel::<(ChannelId, ChannelMsg)>::wait_for_open(
+            ChannelReadHalf { receiver, eof_seen: false },
+            open_rx,
+            &sender,
+            priority_sender,
+            window_size.clone(),
+        ));
+        // The confirmation is ready, but growing the window cannot finish yet.
+        assert!(futures::poll!(opening.as_mut()).is_pending());
+
+        drop(opening);
+        drop(window_lock);
+
+        assert!(matches!(
+            priority_receiver.try_recv(),
+            Ok((ChannelId(43), ChannelMsg::Close))
+        ));
+        assert!(priority_receiver.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reserve_writable_chunk_wakes_reliably_under_concurrent_close(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for iteration in 0..128 {
+            let window_size = WindowSizeRef::new(0);
+            let (write_half, _receiver) = test_write_half(window_size.clone(), 1024);
+            let reserve = write_half.reserve_writable_chunk(1);
+            tokio::pin!(reserve);
+
+            if iteration % 2 == 0 {
+                assert!(futures::poll!(reserve.as_mut()).is_pending());
+            }
+            let close = tokio::spawn(async move {
+                window_size.close();
+            });
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), reserve).await?;
+            assert!(matches!(result, Err(Error::SendError)));
+            close.await?;
+        }
+        Ok(())
+    }
 
     fn test_write_half(
         window_size: WindowSizeRef,

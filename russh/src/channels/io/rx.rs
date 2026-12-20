@@ -13,6 +13,7 @@ pub struct ChannelRx<R> {
     buffer: Option<(ChannelMsg, usize)>,
 
     ext: Option<u32>,
+    close_on_eof: bool,
 }
 
 impl<R> ChannelRx<R> {
@@ -21,6 +22,23 @@ impl<R> ChannelRx<R> {
             channel,
             buffer: None,
             ext,
+            close_on_eof: false,
+        }
+    }
+
+    pub(crate) fn new_close_on_eof(mut channel: R, ext: Option<u32>) -> Self
+    where
+        R: BorrowMut<ChannelReadHalf>,
+    {
+        let read_half = channel.borrow_mut();
+        if read_half.eof_seen {
+            read_half.close_inbound();
+        }
+        Self {
+            channel,
+            buffer: None,
+            ext,
+            close_on_eof: true,
         }
     }
 }
@@ -34,6 +52,14 @@ where
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let close_on_eof = self.close_on_eof;
+        let read_half = self.channel.borrow_mut();
+        if read_half.eof_seen {
+            if close_on_eof {
+                read_half.close_inbound();
+            }
+            return Poll::Ready(Ok(()));
+        }
         let (msg, mut idx) = match self.buffer.take() {
             Some(msg) => msg,
             None => match ready!(self.channel.borrow_mut().receiver.poll_recv(cx)) {
@@ -72,7 +98,14 @@ where
                 Poll::Ready(Ok(()))
             }
             (ChannelMsg::Eof, _) => {
-                self.channel.borrow_mut().receiver.close();
+                let close_on_eof = self.close_on_eof;
+                let read_half = self.channel.borrow_mut();
+                read_half.eof_seen = true;
+                if close_on_eof {
+                    // `ChannelStream` exposes no `wait()` method to drain post-EOF
+                    // control messages, so close its inbound receiver immediately.
+                    read_half.close_inbound();
+                }
 
                 Poll::Ready(Ok(()))
             }

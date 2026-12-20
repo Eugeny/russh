@@ -3,15 +3,14 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
-use channels::WindowSizeRef;
 use kex::ServerKex;
 use log::debug;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf};
+use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef};
 use crate::helpers::NameList;
 use crate::kex::{EXTENSION_SUPPORT_AS_CLIENT, KexCause, SessionKexState};
 use crate::{ChannelOpenFailure, map_err, msg};
@@ -246,8 +245,7 @@ impl Handle {
     /// confirmed that it allows agent forwarding. See
     /// [PROTOCOL.agent](https://datatracker.ietf.org/doc/html/draft-miller-ssh-agent).
     pub async fn channel_open_agent(&self) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let channel_ref = ChannelRef::new(sender);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -255,8 +253,14 @@ impl Handle {
             .await
             .map_err(|_| Error::SendError)?;
 
-        self.wait_channel_confirmation(receiver, window_size_ref)
-            .await
+        Channel::wait_for_open(
+            ChannelReadHalf { receiver, eof_seen: false },
+            open_rx,
+            &self.sender,
+            self.priority_sender.clone(),
+            window_size_ref,
+        )
+        .await
     }
 
     /// Request a session channel (the most basic type of
@@ -265,8 +269,7 @@ impl Handle {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let channel_ref = ChannelRef::new(sender);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -274,8 +277,14 @@ impl Handle {
             .await
             .map_err(|_| Error::SendError)?;
 
-        self.wait_channel_confirmation(receiver, window_size_ref)
-            .await
+        Channel::wait_for_open(
+            ChannelReadHalf { receiver, eof_seen: false },
+            open_rx,
+            &self.sender,
+            self.priority_sender.clone(),
+            window_size_ref,
+        )
+        .await
     }
 
     /// Open a TCP/IP forwarding channel. This is usually done when a
@@ -290,8 +299,7 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let channel_ref = ChannelRef::new(sender);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -304,8 +312,14 @@ impl Handle {
             })
             .await
             .map_err(|_| Error::SendError)?;
-        self.wait_channel_confirmation(receiver, window_size_ref)
-            .await
+        Channel::wait_for_open(
+            ChannelReadHalf { receiver, eof_seen: false },
+            open_rx,
+            &self.sender,
+            self.priority_sender.clone(),
+            window_size_ref,
+        )
+        .await
     }
 
     /// Open a direct streamlocal (Unix domain socket) channel on the client.
@@ -313,8 +327,7 @@ impl Handle {
         &self,
         socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let channel_ref = ChannelRef::new(sender);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -324,8 +337,14 @@ impl Handle {
             })
             .await
             .map_err(|_| Error::SendError)?;
-        self.wait_channel_confirmation(receiver, window_size_ref)
-            .await
+        Channel::wait_for_open(
+            ChannelReadHalf { receiver, eof_seen: false },
+            open_rx,
+            &self.sender,
+            self.priority_sender.clone(),
+            window_size_ref,
+        )
+        .await
     }
 
     pub async fn channel_open_forwarded_tcpip<A: Into<String>, B: Into<String>>(
@@ -335,8 +354,7 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let channel_ref = ChannelRef::new(sender);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -349,16 +367,21 @@ impl Handle {
             })
             .await
             .map_err(|_| Error::SendError)?;
-        self.wait_channel_confirmation(receiver, window_size_ref)
-            .await
+        Channel::wait_for_open(
+            ChannelReadHalf { receiver, eof_seen: false },
+            open_rx,
+            &self.sender,
+            self.priority_sender.clone(),
+            window_size_ref,
+        )
+        .await
     }
 
     pub async fn channel_open_forwarded_streamlocal<A: Into<String>>(
         &self,
         server_socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let channel_ref = ChannelRef::new(sender);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -368,8 +391,14 @@ impl Handle {
             })
             .await
             .map_err(|_| Error::SendError)?;
-        self.wait_channel_confirmation(receiver, window_size_ref)
-            .await
+        Channel::wait_for_open(
+            ChannelReadHalf { receiver, eof_seen: false },
+            open_rx,
+            &self.sender,
+            self.priority_sender.clone(),
+            window_size_ref,
+        )
+        .await
     }
 
     pub async fn channel_open_x11<A: Into<String>>(
@@ -377,8 +406,7 @@ impl Handle {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
-        let channel_ref = ChannelRef::new(sender);
+        let (channel_ref, receiver, open_rx) = ChannelRef::pending(self.channel_buffer_size);
         let window_size_ref = channel_ref.window_size().clone();
 
         self.sender
@@ -389,45 +417,14 @@ impl Handle {
             })
             .await
             .map_err(|_| Error::SendError)?;
-        self.wait_channel_confirmation(receiver, window_size_ref)
-            .await
-    }
-
-    async fn wait_channel_confirmation(
-        &self,
-        mut receiver: Receiver<ChannelMsg>,
-        window_size_ref: WindowSizeRef,
-    ) -> Result<Channel<Msg>, Error> {
-        loop {
-            match receiver.recv().await {
-                Some(ChannelMsg::Open {
-                    id,
-                    max_packet_size,
-                    window_size,
-                }) => {
-                    window_size_ref.grow(window_size).await;
-
-                    return Ok(Channel {
-                        write_half: ChannelWriteHalf {
-                            id,
-                            sender: self.sender.clone(),
-                            max_packet_size,
-                            window_size: window_size_ref,
-                        },
-                        read_half: ChannelReadHalf { receiver },
-                    });
-                }
-                Some(ChannelMsg::OpenFailure(reason)) => {
-                    return Err(Error::ChannelOpenFailure(reason));
-                }
-                None => {
-                    return Err(Error::Disconnect);
-                }
-                msg => {
-                    debug!("msg = {msg:?}");
-                }
-            }
-        }
+        Channel::wait_for_open(
+            ChannelReadHalf { receiver, eof_seen: false },
+            open_rx,
+            &self.sender,
+            self.priority_sender.clone(),
+            window_size_ref,
+        )
+        .await
     }
 
     /// If the program was killed by a signal, send the details about the signal to the client.
@@ -536,12 +533,16 @@ impl Session {
                 debug!("window adjusted to {new_size:?} for channel {id:?}");
             }
             Msg::ChannelOpenAgent { channel_ref } => {
-                let id = self.channel_open_agent()?;
-                self.channels.insert(id, channel_ref);
+                if !channel_ref.is_open_cancelled() {
+                    let id = self.channel_open_agent()?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenSession { channel_ref } => {
-                let id = self.channel_open_session()?;
-                self.channels.insert(id, channel_ref);
+                if !channel_ref.is_open_cancelled() {
+                    let id = self.channel_open_session()?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenDirectTcpIp {
                 host_to_connect,
@@ -550,20 +551,24 @@ impl Session {
                 originator_port,
                 channel_ref,
             } => {
-                let id = self.channel_open_direct_tcpip(
-                    &host_to_connect,
-                    port_to_connect,
-                    &originator_address,
-                    originator_port,
-                )?;
-                self.channels.insert(id, channel_ref);
+                if !channel_ref.is_open_cancelled() {
+                    let id = self.channel_open_direct_tcpip(
+                        &host_to_connect,
+                        port_to_connect,
+                        &originator_address,
+                        originator_port,
+                    )?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenDirectStreamLocal {
                 socket_path,
                 channel_ref,
             } => {
-                let id = self.channel_open_direct_streamlocal(&socket_path)?;
-                self.channels.insert(id, channel_ref);
+                if !channel_ref.is_open_cancelled() {
+                    let id = self.channel_open_direct_streamlocal(&socket_path)?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenForwardedTcpIp {
                 connected_address,
@@ -572,28 +577,34 @@ impl Session {
                 originator_port,
                 channel_ref,
             } => {
-                let id = self.channel_open_forwarded_tcpip(
-                    &connected_address,
-                    connected_port,
-                    &originator_address,
-                    originator_port,
-                )?;
-                self.channels.insert(id, channel_ref);
+                if !channel_ref.is_open_cancelled() {
+                    let id = self.channel_open_forwarded_tcpip(
+                        &connected_address,
+                        connected_port,
+                        &originator_address,
+                        originator_port,
+                    )?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenForwardedStreamLocal {
                 server_socket_path,
                 channel_ref,
             } => {
-                let id = self.channel_open_forwarded_streamlocal(&server_socket_path)?;
-                self.channels.insert(id, channel_ref);
+                if !channel_ref.is_open_cancelled() {
+                    let id = self.channel_open_forwarded_streamlocal(&server_socket_path)?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::ChannelOpenX11 {
                 originator_address,
                 originator_port,
                 channel_ref,
             } => {
-                let id = self.channel_open_x11(&originator_address, originator_port)?;
-                self.channels.insert(id, channel_ref);
+                if !channel_ref.is_open_cancelled() {
+                    let id = self.channel_open_x11(&originator_address, originator_port)?;
+                    self.channels.insert(id, channel_ref);
+                }
             }
             Msg::TcpIpForward {
                 address,
@@ -683,14 +694,13 @@ impl Session {
                 while drained < MAX_MESSAGES_PER_BATCH {
                     // Only Empty/Disconnected end the drain; both mean "nothing
                     // more to hand off right now", so treat them the same.
-                    let msg = match self.priority_receiver.try_recv() {
-                        Ok(msg) => msg,
+                    match self.priority_receiver.try_recv() {
+                        Ok(msg) => self.dispatch_priority_msg(msg)?,
                         Err(_) => match self.receiver.try_recv() {
-                            Ok(msg) => msg,
+                            Ok(msg) => self.dispatch_msg(msg)?,
                             Err(_) => break,
                         },
                     };
-                    self.dispatch_msg(msg)?;
                     drained += 1;
                     if self.common.has_any_pending_data() {
                         break;
@@ -782,7 +792,7 @@ impl Session {
                 }
                 msg = self.priority_receiver.recv(), if !self.kex.active() => {
                     match msg {
-                        Some(msg) => self.dispatch_msg(msg)?,
+                        Some(msg) => self.dispatch_priority_msg(msg)?,
                         None => {
                             debug!("self.priority_receiver: received None");
                         }
@@ -796,7 +806,7 @@ impl Session {
                     // silently drop it (the channel is only registered when
                     // its open reply is processed).
                     while let Ok(reply) = self.priority_receiver.try_recv() {
-                        self.dispatch_msg(reply)?;
+                        self.dispatch_priority_msg(reply)?;
                     }
                     match msg {
                         Some(msg) => self.dispatch_msg(msg)?,
@@ -1147,10 +1157,29 @@ impl Session {
         Ok(())
     }
 
+    fn dispatch_priority_msg(&mut self, msg: Msg) -> Result<(), Error> {
+        match msg {
+            Msg::Channel(id, ChannelMsg::Close) => self.close_immediately(id),
+            other => self.dispatch_msg(other),
+        }
+    }
+
     /// Close a channel.
     pub fn close(&mut self, channel: ChannelId) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted {
-            enc.close(channel)
+            enc.close(channel)?;
+            self.channels.remove(&channel);
+            Ok(())
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub(crate) fn close_immediately(&mut self, channel: ChannelId) -> Result<(), Error> {
+        if let Some(ref mut enc) = self.common.encrypted {
+            enc.close_immediately(channel)?;
+            self.channels.remove(&channel);
+            Ok(())
         } else {
             unreachable!()
         }
@@ -1674,6 +1703,58 @@ mod tests {
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_opens_are_skipped_before_server_dispatch() -> Result<(), crate::Error> {
+        let mut session = authenticated_session();
+
+        for kind in 0..7 {
+            let (channel_ref, _receiver, open_rx) = ChannelRef::pending(1);
+            drop(open_rx);
+            let message = match kind {
+                0 => Msg::ChannelOpenAgent { channel_ref },
+                1 => Msg::ChannelOpenSession { channel_ref },
+                2 => Msg::ChannelOpenDirectTcpIp {
+                    host_to_connect: "localhost".into(),
+                    port_to_connect: 22,
+                    originator_address: "localhost".into(),
+                    originator_port: 1234,
+                    channel_ref,
+                },
+                3 => Msg::ChannelOpenDirectStreamLocal {
+                    socket_path: "/tmp/cancelled-open".into(),
+                    channel_ref,
+                },
+                4 => Msg::ChannelOpenForwardedTcpIp {
+                    connected_address: "localhost".into(),
+                    connected_port: 22,
+                    originator_address: "localhost".into(),
+                    originator_port: 1234,
+                    channel_ref,
+                },
+                5 => Msg::ChannelOpenForwardedStreamLocal {
+                    server_socket_path: "/tmp/cancelled-open".into(),
+                    channel_ref,
+                },
+                _ => Msg::ChannelOpenX11 {
+                    originator_address: "localhost".into(),
+                    originator_port: 6000,
+                    channel_ref,
+                },
+            };
+            session.dispatch_msg(message)?;
+            let enc = session
+                .common
+                .encrypted
+                .as_ref()
+                .ok_or(crate::Error::Inconsistent)?;
+            assert!(enc.channels.is_empty());
+            assert!(enc.write.is_empty());
+            assert_eq!(enc.last_channel_id, Wrapping(0));
+            assert!(session.channels.is_empty());
+        }
+        Ok(())
     }
 
     fn compressed_debug_payload(payload_len: usize) -> Vec<u8> {

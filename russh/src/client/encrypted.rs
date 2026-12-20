@@ -23,6 +23,7 @@ use ssh_key::{Algorithm, PublicKey, Signature};
 use super::IncomingSshPacket;
 use crate::auth::AuthRequest;
 use crate::cert::PublicKeyOrCertificate;
+use crate::channels::OpenReplyOutcome;
 use crate::client::{ChannelOpenHandle, Handler, Msg, Prompt, Reply, Session};
 use crate::helpers::{AlgorithmExt, NameList, sign_with_hash_alg};
 use crate::keys::key::parse_public_key;
@@ -533,14 +534,15 @@ impl Session {
                 };
 
                 if let Some(channel) = self.channels.get(&local_id) {
-                    channel
-                        .send(ChannelMsg::Open {
-                            id: local_id,
-                            max_packet_size: msg.maximum_packet_size,
-                            window_size: msg.initial_window_size,
-                        })
-                        .await
-                        .unwrap_or(());
+                    let opened = ChannelMsg::Open {
+                        id: local_id,
+                        max_packet_size: msg.maximum_packet_size,
+                        window_size: msg.initial_window_size,
+                    };
+                    if channel.send_open_reply(opened).await == OpenReplyOutcome::Cancelled {
+                        self.close(local_id)?;
+                        return Ok(());
+                    }
                 } else {
                     error!("no channel for id {local_id:?}");
                 }
@@ -610,7 +612,7 @@ impl Session {
 
                 if let Some(sender) = self.channels.remove(&channel_num) {
                     let _ = sender
-                        .send(ChannelMsg::OpenFailure(reason_code.clone()))
+                        .send_open_reply(ChannelMsg::OpenFailure(reason_code.clone()))
                         .await;
                 }
 
@@ -625,6 +627,9 @@ impl Session {
                 let data = map_err!(Bytes::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
                 if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
+                if self.common.is_locally_closed(channel_num) {
                     return Ok(());
                 }
                 let target = self.common.config.window_size;
@@ -653,6 +658,9 @@ impl Session {
                 let data = map_err!(Bytes::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
                 if !self.common.is_established_channel(channel_num) {
+                    return Ok(());
+                }
+                if self.common.is_locally_closed(channel_num) {
                     return Ok(());
                 }
                 let target = self.common.config.window_size;
@@ -892,6 +900,7 @@ impl Session {
                     recipient_maximum_packet_size: msg.recipient_maximum_packet_size,
                     sender_maximum_packet_size: self.common.config.maximum_packet_size,
                     confirmed: true,
+                    locally_closed: false,
                     wants_reply: false,
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
