@@ -1645,6 +1645,7 @@ mod tests {
                     last_channel_id: Wrapping(0),
                     write: Vec::new(),
                     write_cursor: 0,
+                    write_sensitive: false,
                     last_rekey: russh_util::time::Instant::now(),
                     server_compression: Compression::None,
                     client_compression: Compression::None,
