@@ -149,6 +149,13 @@ impl<C> CommonSession<C> {
             .is_some_and(|channel| channel.confirmed)
     }
 
+    pub(crate) fn is_locally_closed(&self, channel: ChannelId) -> bool {
+        self.encrypted
+            .as_ref()
+            .and_then(|enc| enc.channels.get(&channel))
+            .is_some_and(|ch| ch.locally_closed)
+    }
+
     /// `CHANNEL_OPEN_CONFIRMATION` and `CHANNEL_OPEN_FAILURE` are only valid
     /// as the reply to a local open that is still waiting for one. Channels
     /// opened by the peer are inserted already confirmed, so they never match.
@@ -295,6 +302,9 @@ impl Encrypted {
     }
 
     pub fn close(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
+        if let Some(params) = self.channels.get_mut(&channel) {
+            params.locally_closed = true;
+        }
         if let Some(channel) = self.has_pending_data_mut(channel) {
             channel.pending_close = true;
         } else {
@@ -305,6 +315,13 @@ impl Encrypted {
     }
 
     pub(crate) fn close_from_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
+        self.close_immediately(channel)
+    }
+
+    /// Immediately send `CHANNEL_CLOSE` and discard any queued `pending_data`
+    /// for `channel`. Used when aborting a cancelled channel open so queued
+    /// outbound data cannot stall the session.
+    pub(crate) fn close_immediately(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
         self.byte(channel, msg::CHANNEL_CLOSE)?;
         self.channels.remove(&channel);
         Ok(())
@@ -795,6 +812,7 @@ impl Encrypted {
                     sender_maximum_packet_size: maxpacket,
                     recipient_maximum_packet_size: 0,
                     confirmed: false,
+                    locally_closed: false,
                     wants_reply: false,
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
@@ -924,6 +942,7 @@ mod tests {
             recipient_maximum_packet_size: 1024,
             sender_maximum_packet_size: 1024,
             confirmed: true,
+            locally_closed: false,
             wants_reply: false,
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
@@ -978,6 +997,7 @@ mod tests {
             recipient_maximum_packet_size: 1024,
             sender_maximum_packet_size: 1024,
             confirmed: true,
+            locally_closed: false,
             wants_reply: false,
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,

@@ -506,6 +506,7 @@ pub(crate) struct ChannelParams {
     sender_maximum_packet_size: u32,
     /// Has the other side confirmed the channel?
     pub confirmed: bool,
+    pub(crate) locally_closed: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     wants_reply: bool,
     /// (buffer, extended stream #, data offset in buffer)

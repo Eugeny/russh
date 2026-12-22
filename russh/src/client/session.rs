@@ -543,7 +543,19 @@ impl Session {
 
     pub fn close(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted {
-            enc.close(channel)
+            enc.close(channel)?;
+            self.channels.remove(&channel);
+            Ok(())
+        } else {
+            unreachable!()
+        }
+    }
+
+    pub(crate) fn close_immediately(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
+        if let Some(ref mut enc) = self.common.encrypted {
+            enc.close_immediately(channel)?;
+            self.channels.remove(&channel);
+            Ok(())
         } else {
             unreachable!()
         }
