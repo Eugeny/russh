@@ -567,6 +567,91 @@ mod channels {
         .await;
     }
 
+    /// A `break` request (RFC 4335) reaches the server's handler and its channel.
+    #[tokio::test]
+    async fn test_channel_break() {
+        #[derive(Debug)]
+        struct Client {}
+
+        impl client::Handler for Client {
+            type Error = crate::Error;
+
+            async fn check_server_key(
+                &mut self,
+                _server_public_key: &PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+
+        struct ServerHandle {
+            got: Option<tokio::sync::oneshot::Sender<(u32, u32)>>,
+        }
+
+        impl server::Handler for ServerHandle {
+            type Error = crate::Error;
+
+            async fn auth_publickey(
+                &mut self,
+                _: &str,
+                _: server::VerifiedPublicKey<'_>,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                mut channel: Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                let got = self.got.take();
+                tokio::spawn(async move {
+                    while let Some(msg) = channel.wait().await {
+                        if let ChannelMsg::Break { length_ms } = msg {
+                            if let Some(got) = got {
+                                let _ = got.send((length_ms, 0));
+                            }
+                            break;
+                        }
+                    }
+                });
+                Ok(())
+            }
+
+            async fn channel_break(
+                &mut self,
+                _channel: ChannelId,
+                length_ms: u32,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                assert_eq!(length_ms, 300);
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        test_session(
+            Client {},
+            ServerHandle {
+                got: Some(tx),
+            },
+            |c| async move {
+                let ch = c.channel_open_session().await.unwrap();
+                ch.send_break(300).await.unwrap();
+                let (length_ms, _) = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                    .await
+                    .expect("no break on the server's channel")
+                    .unwrap();
+                assert_eq!(length_ms, 300);
+                c
+            },
+            |s| async move { s },
+        )
+        .await;
+    }
+
     /// Verify that the server-side CHANNEL_CLOSE handler delivers
     /// `ChannelMsg::Close` before the channel stream ends.
     #[tokio::test]
