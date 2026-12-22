@@ -94,7 +94,9 @@ pub struct Session {
     channels: HashMap<ChannelId, ChannelRef>,
     target_window_size: u32,
     pending_reads: Vec<Vec<u8>>,
-    pending_len: u32,
+    pending_len: u64,
+    /// Server channel opens that the handler has not answered yet
+    pending_channel_opens: usize,
     priority_sender: UnboundedSender<Msg>,
     priority_receiver: UnboundedReceiver<Msg>,
     inbound_channel_sender: Sender<Msg>,
@@ -1358,6 +1360,7 @@ impl Session {
             channels: HashMap::new(),
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_channel_opens: 0,
             open_global_requests: VecDeque::new(),
             server_sig_algs: None,
             ext_info_count: 0,
@@ -1867,6 +1870,7 @@ impl Session {
         pending: crate::PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), crate::Error> {
+        self.pending_channel_opens = self.pending_channel_opens.saturating_sub(1);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
@@ -2027,9 +2031,8 @@ async fn reply<H: Handler>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u64);
+                if session.pending_len > 2 * u64::from(session.common.config.window_size) {
                     return Err(crate::Error::Pending.into());
                 }
             }
@@ -2787,6 +2790,7 @@ impl Default for GexParams {
 
 /// The configuration of clients.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Config {
     /// The client ID string sent at the beginning of the protocol.
     pub client_id: SshId,
@@ -2798,6 +2802,10 @@ pub struct Config {
     pub maximum_packet_size: u32,
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
     pub channel_buffer_size: usize,
+    /// Maximum number of open channels on a connection. Channel opens that
+    /// the handler has not answered yet count too. Opens over the limit are
+    /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`
+    pub max_channels: usize,
     /// Lists of preferred algorithms.
     pub preferred: negotiation::Preferred,
     /// Time after which the connection is garbage-collected.
@@ -2827,6 +2835,7 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
+            max_channels: 1024,
             preferred: Default::default(),
             inactivity_timeout: None,
             keepalive_interval: None,

@@ -59,17 +59,15 @@ async fn main() {
             .fingerprint(HashAlg::Sha256)
     });
 
-    let config = russh::server::Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(3600)),
-        auth_rejection_time: std::time::Duration::from_secs(3),
-        auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
-        keys: vec![key],
-        certificates: certs,
-        preferred: Preferred {
-            // kex: std::borrow::Cow::Owned(vec![russh::kex::DH_GEX_SHA256]),
-            ..Preferred::default()
-        },
-        ..Default::default()
+    let mut config = russh::server::Config::default();
+    config.inactivity_timeout = Some(std::time::Duration::from_secs(3600));
+    config.auth_rejection_time = std::time::Duration::from_secs(3);
+    config.auth_rejection_time_initial = Some(std::time::Duration::from_secs(0));
+    config.keys = vec![key];
+    config.certificates = certs;
+    config.preferred = Preferred {
+        // kex: std::borrow::Cow::Owned(vec![russh::kex::DH_GEX_SHA256]),
+        ..Preferred::default()
     };
     let config = Arc::new(config);
     let mut sh = Server {

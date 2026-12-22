@@ -62,6 +62,7 @@ pub use self::session::*;
 mod encrypted;
 
 /// Configuration of a server.
+#[non_exhaustive]
 pub struct Config {
     /// The server ID string sent at the beginning of the protocol.
     pub server_id: SshId,
@@ -85,6 +86,10 @@ pub struct Config {
     pub maximum_packet_size: u32,
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
     pub channel_buffer_size: usize,
+    /// Maximum number of open channels on a connection. Channel opens that
+    /// the handler has not answered yet count too. Opens over the limit are
+    /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`
+    pub max_channels: usize,
     /// Internal event buffer size
     pub event_buffer_size: usize,
     /// Lists of preferred algorithms.
@@ -118,6 +123,7 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
+            max_channels: 1024,
             event_buffer_size: 10,
             limits: Limits::default(),
             preferred: Default::default(),
@@ -146,6 +152,7 @@ impl Debug for Config {
             .field("window_size", &self.window_size)
             .field("maximum_packet_size", &self.maximum_packet_size)
             .field("channel_buffer_size", &self.channel_buffer_size)
+            .field("max_channels", &self.max_channels)
             .field("event_buffer_size", &self.event_buffer_size)
             .field("limits", &self.limits)
             .field("preferred", &self.preferred)
@@ -1223,6 +1230,7 @@ where
         sender: handle.clone(),
         pending_reads: Vec::new(),
         pending_len: 0,
+        pending_channel_opens: 0,
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),
         kex: SessionKexState::Idle,
@@ -1325,9 +1333,8 @@ async fn reply<H: Handler + Send>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u64);
+                if session.pending_len > 2 * u64::from(session.common.config.window_size) {
                     return Err(crate::Error::Pending.into());
                 }
             }

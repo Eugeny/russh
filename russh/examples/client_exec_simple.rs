@@ -90,16 +90,14 @@ impl Session {
             openssh_cert = Some(load_openssh_certificate(openssh_cert_path.unwrap())?);
         }
 
-        let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(5)),
-            preferred: Preferred {
-                kex: Cow::Owned(vec![
-                    russh::kex::CURVE25519_PRE_RFC_8731,
-                    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
-                ]),
-                ..Default::default()
-            },
-            ..<_>::default()
+        let mut config = client::Config::default();
+        config.inactivity_timeout = Some(Duration::from_secs(5));
+        config.preferred = Preferred {
+            kex: Cow::Owned(vec![
+                russh::kex::CURVE25519_PRE_RFC_8731,
+                russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+            ]),
+            ..Default::default()
         };
 
         let config = Arc::new(config);

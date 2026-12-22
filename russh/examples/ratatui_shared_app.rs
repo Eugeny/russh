@@ -115,17 +115,14 @@ impl AppServer {
             }
         });
 
-        let config = Config {
-            inactivity_timeout: Some(std::time::Duration::from_secs(3600)),
-            auth_rejection_time: std::time::Duration::from_secs(3),
-            auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
-            keys: vec![
-                russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)
-                    .unwrap(),
-            ],
-            nodelay: true,
-            ..Default::default()
-        };
+        let mut config = Config::default();
+        config.inactivity_timeout = Some(std::time::Duration::from_secs(3600));
+        config.auth_rejection_time = std::time::Duration::from_secs(3);
+        config.auth_rejection_time_initial = Some(std::time::Duration::from_secs(0));
+        config.keys = vec![
+            russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap(),
+        ];
+        config.nodelay = true;
 
         self.run_on_address(Arc::new(config), ("0.0.0.0", 2222))
             .await?;

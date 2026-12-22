@@ -63,9 +63,11 @@ async fn closing_a_channel_with_its_window_used_up_does_not_stall_the_session()
 }
 
 async fn start_server() -> Result<SocketAddr, anyhow::Error> {
-    let config = Arc::new(server::Config {
-        keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
-        ..Default::default()
+    let config = Arc::new({
+        let mut config = server::Config::default();
+        config.keys =
+            vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
+        config
     });
     let socket = TcpSocket::new_v4()?;
     socket.set_recv_buffer_size(SOCKET_BUFFER)?;

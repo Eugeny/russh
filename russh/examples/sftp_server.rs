@@ -176,14 +176,12 @@ async fn main() {
         .filter_level(LevelFilter::Debug)
         .init();
 
-    let config = russh::server::Config {
-        auth_rejection_time: Duration::from_secs(3),
-        auth_rejection_time_initial: Some(Duration::from_secs(0)),
-        keys: vec![
-            russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap(),
-        ],
-        ..Default::default()
-    };
+    let mut config = russh::server::Config::default();
+    config.auth_rejection_time = Duration::from_secs(3);
+    config.auth_rejection_time_initial = Some(Duration::from_secs(0));
+    config.keys = vec![
+        russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap(),
+    ];
 
     let mut server = Server;
 

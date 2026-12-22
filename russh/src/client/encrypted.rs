@@ -879,10 +879,26 @@ impl Session {
                 let msg = OpenChannelMessage::parse(&mut r)?;
 
                 let id = if let Some(ref mut enc) = self.common.encrypted {
+                    // Nothing is allocated or queued for a refused open
+                    if enc.channels.len() + self.pending_channel_opens
+                        >= self.common.config.max_channels
+                    {
+                        debug!("channel limit reached, refusing channel open");
+                        let reason = ChannelOpenFailure::ResourceShortage;
+                        push_packet!(enc.write, {
+                            map_err!(msg::CHANNEL_OPEN_FAILURE.encode(&mut enc.write))?;
+                            map_err!(msg.recipient_channel.encode(&mut enc.write))?;
+                            map_err!(reason.code().encode(&mut enc.write))?;
+                            map_err!(reason.description().encode(&mut enc.write))?;
+                            map_err!("en".encode(&mut enc.write))?;
+                        });
+                        return Ok(());
+                    }
                     enc.new_channel_id()
                 } else {
                     return Err(crate::Error::Inconsistent.into());
                 };
+                self.pending_channel_opens += 1;
 
                 let channel_params = ChannelParams {
                     recipient_channel: msg.recipient_channel,

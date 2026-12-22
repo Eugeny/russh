@@ -162,10 +162,12 @@ struct Server;
 
 impl Server {
     async fn run(addr: SocketAddr) {
-        let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
-            window_size: WINDOW_SIZE,
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = server::Config::default();
+            config.keys =
+                vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
+            config.window_size = WINDOW_SIZE;
+            config
         });
         let mut sh = Server {};
 

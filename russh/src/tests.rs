@@ -398,6 +398,65 @@ mod channels {
     }
 
     #[tokio::test]
+    async fn test_client_refuses_channels_over_the_limit() {
+        struct Client {}
+
+        impl client::Handler for Client {
+            type Error = crate::Error;
+
+            async fn check_server_key(
+                &mut self,
+                _server_public_key: &PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+
+            async fn server_channel_open_session(
+                &mut self,
+                _channel: Channel<client::Msg>,
+                reply: client::ChannelOpenHandle,
+                _session: &mut client::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+        }
+
+        struct ServerHandle {}
+
+        impl server::Handler for ServerHandle {
+            type Error = crate::Error;
+
+            async fn auth_publickey(
+                &mut self,
+                _: &str,
+                _: server::VerifiedPublicKey<'_>,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+        }
+
+        test_session(
+            Client {},
+            ServerHandle {},
+            |c| async move { c },
+            |s| async move {
+                let limit = client::Config::default().max_channels;
+                let mut channels = Vec::new();
+                for _ in 0..limit {
+                    channels.push(s.channel_open_session().await.unwrap());
+                }
+                match s.channel_open_session().await {
+                    Err(crate::Error::ChannelOpenFailure(ChannelOpenFailure::ResourceShortage)) => {}
+                    other => panic!("expected a refusal, got {other:?}"),
+                }
+                s
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_channel_streams() {
         #[derive(Debug)]
         struct Client {}
@@ -1224,6 +1283,61 @@ pub(crate) mod raw_no_crypto {
             session.result().await,
             ServerSignal::Survived { .. }
         ));
+    }
+
+    const MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
+    const TEST_MAX_CHANNELS: usize = 4;
+
+    fn limit_channels(mut config: Arc<server::Config>) -> Arc<server::Config> {
+        Arc::get_mut(&mut config).unwrap().max_channels = TEST_MAX_CHANNELS;
+        config
+    }
+
+    /// Returns the number of confirmations. Every other reply must be an
+    /// `SSH_OPEN_RESOURCE_SHORTAGE` failure
+    async fn read_channel_open_replies(session: &mut RawSession, count: usize) -> usize {
+        let mut confirmed = 0;
+        for _ in 0..count {
+            let reply = read_packet(&mut session.stream).await.unwrap();
+            match reply.first() {
+                Some(&MSG_CHANNEL_OPEN_CONFIRMATION) => confirmed += 1,
+                Some(&MSG_CHANNEL_OPEN_FAILURE) => assert_eq!(BigEndian::read_u32(&reply[5..9]), 4),
+                other => panic!("unexpected reply {other:?}"),
+            }
+        }
+        confirmed
+    }
+
+    fn channel_opens_handled(session: &RawSession) -> usize {
+        let events = session.events.lock().unwrap();
+        events
+            .iter()
+            .filter(|e| **e == "channel_open_session")
+            .count()
+    }
+
+    /// The handler accepts every open that it sees. Opens over `max_channels`
+    /// are refused before the handler is called
+    #[tokio::test]
+    async fn channel_opens_over_the_limit_are_refused() {
+        let mut session =
+            RawSession::connect_without_kex_with_config(limit_channels(no_crypto_server_config()))
+                .await;
+        raw_client_no_crypto_kex(&mut session.stream).await.unwrap();
+        session.auth_none().await.unwrap();
+
+        const OPENS: usize = TEST_MAX_CHANNELS + 6;
+        for _ in 0..OPENS {
+            let mut open = vec![MSG_CHANNEL_OPEN];
+            open.extend(channel_open_payload(b"session"));
+            session.send_packet(&open).await.unwrap();
+        }
+
+        assert_eq!(
+            read_channel_open_replies(&mut session, OPENS).await,
+            TEST_MAX_CHANNELS
+        );
+        assert_eq!(channel_opens_handled(&session), TEST_MAX_CHANNELS);
     }
 
     fn no_crypto_server_config() -> Arc<server::Config> {
