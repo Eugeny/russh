@@ -165,6 +165,7 @@ impl Preferred {
     }
 }
 
+// large fixed DH groups (15-18) are opt-in due to CPU cost
 const SAFE_KEX_ORDER: &[kex::Name] = &[
     #[cfg(feature = "kex-mlkem")]
     kex::MLKEM768X25519_SHA256,
@@ -176,14 +177,6 @@ const SAFE_KEX_ORDER: &[kex::Name] = &[
     kex::CURVE25519_PRE_RFC_8731,
     #[cfg(feature = "kex-dh")]
     kex::DH_GEX_SHA256,
-    #[cfg(feature = "kex-dh")]
-    kex::DH_G18_SHA512,
-    #[cfg(feature = "kex-dh")]
-    kex::DH_G17_SHA512,
-    #[cfg(feature = "kex-dh")]
-    kex::DH_G16_SHA512,
-    #[cfg(feature = "kex-dh")]
-    kex::DH_G15_SHA512,
     #[cfg(feature = "kex-dh")]
     kex::DH_G14_SHA256,
     kex::EXTENSION_SUPPORT_AS_CLIENT,

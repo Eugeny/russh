@@ -223,7 +223,7 @@ impl<D: Digest> KexAlgorithmImplementor for DhGroupKex<D> {
 
         trace!("client_pubkey: {client_pubkey:?}");
 
-        dh.generate_private_key(true);
+        dh.generate_private_key();
         let server_pubkey = &dh.generate_public_key();
         if !dh.validate_public_key(server_pubkey) {
             return Err(Error::Inconsistent);
@@ -259,7 +259,7 @@ impl<D: Digest> KexAlgorithmImplementor for DhGroupKex<D> {
             return Err(Error::Inconsistent);
         };
 
-        dh.generate_private_key(false);
+        dh.generate_private_key();
         let client_pubkey = &dh.generate_public_key();
 
         if !dh.validate_public_key(client_pubkey) {
