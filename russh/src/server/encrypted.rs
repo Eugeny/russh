@@ -982,6 +982,7 @@ mod tests {
             pending_len: 0,
             pending_limit: 0,
             reads_receiver,
+            pending_channel_opens: 0,
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -1753,6 +1754,12 @@ impl Session {
                     // was denied): drop it without invoking any handler callback.
                     return Ok(());
                 }
+                if !self.common.is_session_channel(channel_num) {
+                    // RFC 4254 section 6 defines every request below for session channels only
+                    debug!("rejecting {req_type} request on non-session channel {channel_num:?}");
+                    self.channel_failure(channel_num)?;
+                    return Ok(());
+                }
                 match req_type.as_str() {
                     "pty-req" => {
                         let term = map_err!(String::decode(r))?;
@@ -2180,10 +2187,24 @@ impl Session {
         let msg = OpenChannelMessage::parse(r)?;
 
         let sender_channel = if let Some(ref mut enc) = self.common.encrypted {
+            // Nothing is allocated or queued for a refused open
+            if enc.channels.len() + self.pending_channel_opens >= self.common.config.max_channels {
+                debug!("channel limit reached, refusing channel open");
+                let reason = ChannelOpenFailure::ResourceShortage;
+                push_packet!(enc.write, {
+                    map_err!(msg::CHANNEL_OPEN_FAILURE.encode(&mut enc.write))?;
+                    map_err!(msg.recipient_channel.encode(&mut enc.write))?;
+                    map_err!(reason.code().encode(&mut enc.write))?;
+                    map_err!(reason.description().encode(&mut enc.write))?;
+                    map_err!("en".encode(&mut enc.write))?;
+                });
+                return Ok(());
+            }
             enc.new_channel_id()
         } else {
             unreachable!()
         };
+        self.pending_channel_opens += 1;
         let channel_params = ChannelParams {
             recipient_channel: msg.recipient_channel,
 
@@ -2197,6 +2218,7 @@ impl Session {
             sender_maximum_packet_size: self.common.config.maximum_packet_size,
             confirmed: true,
             wants_reply: false,
+            session: matches!(msg.typ, ChannelType::Session),
             pending_data: std::collections::VecDeque::new(),
             pending_eof: false,
             pending_close: false,

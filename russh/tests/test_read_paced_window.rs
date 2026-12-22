@@ -71,18 +71,14 @@ async fn connect() -> anyhow::Result<Connection> {
 async fn connect_with(window_size: u32) -> anyhow::Result<Connection> {
     let (server_io, client_io) = tokio::io::duplex(65536);
     let (opened_sender, opened) = mpsc::unbounded_channel();
-    let config = server::Config {
-        keys: vec![PrivateKey::random(
-            &mut rand::rng(),
-            ssh_key::Algorithm::Ed25519,
-        )?],
-        window_size,
-        ..Default::default()
-    };
-    let client_config = client::Config {
-        window_size,
-        ..Default::default()
-    };
+    let mut config = server::Config::default();
+    config.keys = vec![PrivateKey::random(
+        &mut rand::rng(),
+        ssh_key::Algorithm::Ed25519,
+    )?];
+    config.window_size = window_size;
+    let mut client_config = client::Config::default();
+    client_config.window_size = window_size;
     let (server, client) = tokio::join!(
         server::run_stream(
             Arc::new(config),

@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
-use russh::keys::Certificate;
+use russh::keys::ssh_key::Fingerprint;
+use russh::keys::{Certificate, HashAlg};
 use russh::server::{Msg, Server as _, Session, VerifiedPublicKey};
 use russh::*;
 use tokio::net::TcpListener;
@@ -22,6 +23,11 @@ struct Cli {
     /// Path to the certificate file (optional)
     #[clap(short, long)]
     cert: Option<PathBuf>,
+
+    /// Public key of the CA that signs user certificates. Certificate
+    /// authentication is rejected without it
+    #[clap(long)]
+    user_ca: Option<PathBuf>,
 
     /// Port to listen on
     #[clap(short, long, default_value_t = 2222)]
@@ -47,22 +53,27 @@ async fn main() {
         certs.push(cert);
     }
 
-    let config = russh::server::Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(3600)),
-        auth_rejection_time: std::time::Duration::from_secs(3),
-        auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
-        keys: vec![key],
-        certificates: certs,
-        preferred: Preferred {
-            // kex: std::borrow::Cow::Owned(vec![russh::kex::DH_GEX_SHA256]),
-            ..Preferred::default()
-        },
-        ..Default::default()
+    let trusted_user_ca = args.user_ca.map(|path| {
+        russh::keys::load_public_key(path)
+            .expect("Could not load user CA public key")
+            .fingerprint(HashAlg::Sha256)
+    });
+
+    let mut config = russh::server::Config::default();
+    config.inactivity_timeout = Some(std::time::Duration::from_secs(3600));
+    config.auth_rejection_time = std::time::Duration::from_secs(3);
+    config.auth_rejection_time_initial = Some(std::time::Duration::from_secs(0));
+    config.keys = vec![key];
+    config.certificates = certs;
+    config.preferred = Preferred {
+        // kex: std::borrow::Cow::Owned(vec![russh::kex::DH_GEX_SHA256]),
+        ..Preferred::default()
     };
     let config = Arc::new(config);
     let mut sh = Server {
         clients: Arc::new(Mutex::new(HashMap::new())),
         id: 0,
+        trusted_user_ca,
     };
 
     let socket = TcpListener::bind(("0.0.0.0", args.port)).await.unwrap();
@@ -82,6 +93,7 @@ async fn main() {
 struct Server {
     clients: Arc<Mutex<HashMap<usize, (ChannelId, russh::server::Handle)>>>,
     id: usize,
+    trusted_user_ca: Option<Fingerprint>,
 }
 
 impl Server {
@@ -134,9 +146,30 @@ impl server::Handler for Server {
 
     async fn auth_openssh_certificate(
         &mut self,
-        _user: &str,
-        _certificate: &Certificate,
+        user: &str,
+        certificate: &Certificate,
     ) -> Result<server::Auth, Self::Error> {
+        // russh has checked the certificate's type, validity window and CA
+        // signature, and that the client owns the key. It has not checked
+        // that the CA is trusted
+        let Some(ca) = &self.trusted_user_ca else {
+            return Ok(server::Auth::reject());
+        };
+        if certificate.validate([ca]).is_err() {
+            return Ok(server::Auth::reject());
+        }
+
+        // An empty principals list means "any user" and is rejected here
+        if !certificate.valid_principals().iter().any(|p| p == user) {
+            return Ok(server::Auth::reject());
+        }
+
+        // This server enforces no critical options. A certificate that has
+        // any must be rejected
+        if !certificate.critical_options().is_empty() {
+            return Ok(server::Auth::reject());
+        }
+
         Ok(server::Auth::Accept)
     }
 

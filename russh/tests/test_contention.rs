@@ -97,13 +97,15 @@ struct Server(SocketAddr);
 
 impl Server {
     async fn run(ssh_addr: SocketAddr, tcp_addr: SocketAddr) {
-        let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
-            preferred: russh::Preferred {
+        let config = Arc::new({
+            let mut config = server::Config::default();
+            config.keys =
+                vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
+            config.preferred = russh::Preferred {
                 cipher: std::borrow::Cow::Borrowed(&[russh::cipher::CHACHA20_POLY1305]),
                 ..Default::default()
-            },
-            ..Default::default()
+            };
+            config
         });
         let mut sh = Server(tcp_addr);
 
