@@ -36,20 +36,18 @@ impl ReadSshIdBuffer {
         }
     }
 
+    /// Returns the length of the first line without its terminator (`\n` or
+    /// `\r\n`), and the length including it
     fn line(&self) -> Option<(usize, usize)> {
-        if self.total < 2 {
-            return None;
-        }
-        #[allow(clippy::indexing_slicing)] // loop bounds keep i + 1 in range
-        for i in 0..self.total - 1 {
-            if self.buf[i] == b'\r' && self.buf[i + 1] == b'\n' {
-                return Some((i, i + 2));
-            }
-            if self.buf[i + 1] == b'\n' {
-                return Some((i + 1, i + 2));
-            }
-        }
-        None
+        #[allow(clippy::indexing_slicing)] // total <= SSH_ID_BUF_SIZE
+        let buf = &self.buf[..self.total];
+        let nl = buf.iter().position(|&b| b == b'\n')?;
+        let len = if nl > 0 && buf.get(nl - 1) == Some(&b'\r') {
+            nl - 1
+        } else {
+            nl
+        };
+        Some((len, nl + 1))
     }
 
     fn discard_line(&mut self) {
@@ -274,6 +272,25 @@ mod tests {
 
         let received = read.read_ssh_id().await;
         assert!(matches!(received.err(), Some(Error::Version)));
+    }
+
+    #[tokio::test]
+    async fn test_ssh_id_after_empty_pre_banner_lines() {
+        for data in [
+            "\nSSH-2.0-OpenSSH_10.2\r\n",
+            "debug\n\nSSH-2.0-OpenSSH_10.2\r\n",
+            "debug\r\n\nSSH-2.0-OpenSSH_10.2\r\n",
+            "debug\r\n\r\nSSH-2.0-OpenSSH_10.2\r\n",
+        ] {
+            let mut read = SshRead::new(data.as_bytes());
+
+            let received = read.read_ssh_id().await;
+            assert_eq!(
+                received.ok(),
+                Some(&b"SSH-2.0-OpenSSH_10.2"[..]),
+                "{data:?}"
+            );
+        }
     }
 
     #[tokio::test]
