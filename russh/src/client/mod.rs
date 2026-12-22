@@ -107,6 +107,9 @@ pub struct Session {
     ext_info_count: u8,
     /// USERAUTH_REQUESTs sent and not yet answered with success or failure
     pending_auth_requests: usize,
+    /// Host key or certificate that the handler accepted last. It stays `None`
+    /// if no exchange has presented a key
+    accepted_server_key: Option<PublicKeyOrCertificate>,
 }
 
 impl Drop for Session {
@@ -1365,6 +1368,7 @@ impl Session {
             server_sig_algs: None,
             ext_info_count: 0,
             pending_auth_requests: 0,
+            accepted_server_key: None,
         }
     }
 
@@ -2063,8 +2067,46 @@ async fn reply<H: Handler>(
                     session.common.strict_kex =
                         session.common.strict_kex || newkeys.names.strict_kex();
 
+                    // A certificate replaces the key check rather than
+                    // adding to it. The key inside a certificate is not
+                    // something the client was ever told to trust — asking
+                    // about it as well would invite an implementation to
+                    // answer yes to the wrong question.
+                    let presented: Option<PublicKeyOrCertificate> =
+                        match (server_host_certificate, server_host_key) {
+                            (Some(certificate), _) => Some(certificate.into()),
+                            (None, Some(server_host_key)) => Some(server_host_key.into()),
+                            // The `none` KEX presents no host key
+                            (None, None) => None,
+                        };
+
                     if session.common.encrypted.is_some() {
                         // This is a rekey
+                        //
+                        // The check runs before `kex_done` and before the new
+                        // keys are installed. A rejected server gets no data
+                        // under the new keys, and the application never sees
+                        // the shared secret
+                        if let Some(presented) = presented {
+                            let Some(previous) = session.accepted_server_key.as_ref() else {
+                                // The initial exchange was `none` and stored no
+                                // key. There is nothing to compare this key
+                                // with, and accepting it unchecked would let
+                                // the server pick its identity now
+                                return Err(crate::Error::Inconsistent.into());
+                            };
+                            let accepted = handler
+                                .check_server_key_rekey(RekeyServerKey {
+                                    presented: &presented,
+                                    previous,
+                                })
+                                .await?;
+                            if !accepted {
+                                return Err(crate::Error::UnknownKey.into());
+                            }
+                            session.accepted_server_key = Some(presented);
+                        }
+
                         handler
                             .kex_done(newkeys.kex.shared_secret_bytes(), &newkeys.names, session)
                             .await?;
@@ -2088,20 +2130,11 @@ async fn reply<H: Handler>(
                         session.pending_len = 0;
                     } else {
                         // This is the initial kex
-                        // A certificate replaces the key check rather than
-                        // adding to it. The key inside a certificate is not
-                        // something the client was ever told to trust — asking
-                        // about it as well would invite an implementation to
-                        // answer yes to the wrong question.
-                        if let Some(certificate) = server_host_certificate {
-                            if !handler.check_server_key(&certificate.into()).await? {
+                        if let Some(presented) = presented {
+                            if !handler.check_server_key(&presented).await? {
                                 return Err(crate::Error::UnknownKey.into());
                             }
-                        } else if let Some(server_host_key) = server_host_key {
-                            let check = handler.check_server_key(&server_host_key.into()).await?;
-                            if !check {
-                                return Err(crate::Error::UnknownKey.into());
-                            }
+                            session.accepted_server_key = Some(presented);
                         }
 
                         handler
@@ -2345,12 +2378,20 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert!(session
-            .process_packet(&mut TestHandler, &packet)
-            .await
-            .is_err());
+        assert!(
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            session.common.encrypted.as_ref().unwrap().received_extensions.len(),
+            session
+                .common
+                .encrypted
+                .as_ref()
+                .unwrap()
+                .received_extensions
+                .len(),
             2
         );
     }
@@ -2436,10 +2477,16 @@ mod tests {
     #[test]
     fn limit_triggered_rekey_waits_for_authentication() {
         let (mut session, _sender, _replies) = keyboard_interactive_session();
-        allow_rekey(&mut session, crate::Limits::new(0, 0, Duration::from_secs(3600)));
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(0, 0, Duration::from_secs(3600)),
+        );
 
         session.flush().unwrap();
-        assert!(!session.kex.active(), "write limit hit before authentication");
+        assert!(
+            !session.kex.active(),
+            "write limit hit before authentication"
+        );
         assert_eq!(session.rekey_time_remaining(), None);
 
         session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
@@ -2456,6 +2503,382 @@ mod tests {
 
         session.initiate_rekey().unwrap();
         assert!(session.kex.active());
+    }
+
+    /// Answers `check_server_key_rekey` with a fixed verdict and records
+    /// the `(presented, previous)` pairs
+    #[derive(Default)]
+    struct RekeyProbe {
+        reject: bool,
+        seen: Vec<(PublicKeyOrCertificate, PublicKeyOrCertificate)>,
+    }
+
+    impl RekeyProbe {
+        fn rejecting() -> Self {
+            Self {
+                reject: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Handler for RekeyProbe {
+        type Error = crate::Error;
+
+        async fn check_server_key_rekey(
+            &mut self,
+            server_key: RekeyServerKey<'_>,
+        ) -> Result<bool, Self::Error> {
+            self.seen.push((
+                copy_identity(server_key.presented),
+                copy_identity(server_key.previous),
+            ));
+            Ok(!self.reject)
+        }
+    }
+
+    /// `PublicKeyOrCertificate` is not `Clone`
+    fn copy_identity(identity: &PublicKeyOrCertificate) -> PublicKeyOrCertificate {
+        match identity {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone().into(),
+            PublicKeyOrCertificate::Certificate(certificate) => certificate.clone().into(),
+        }
+    }
+
+    struct ServerSide;
+
+    impl crate::server::Handler for ServerSide {
+        type Error = crate::Error;
+    }
+
+    /// Drains `writer` and returns the payloads of its cleartext packets
+    fn take_packets(writer: &mut PacketWriter) -> Vec<Vec<u8>> {
+        let buffer = &mut writer.buffer().buffer;
+        let mut payloads = Vec::new();
+        let mut rest = &buffer[..];
+        while !rest.is_empty() {
+            let packet_len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let padding_len = rest[4] as usize;
+            payloads.push(rest[5..4 + packet_len - padding_len].to_vec());
+            rest = &rest[4 + packet_len..];
+        }
+        buffer.clear();
+        payloads
+    }
+
+    fn packet(payload: Vec<u8>) -> IncomingSshPacket {
+        IncomingSshPacket {
+            buffer: payload,
+            seqn: Wrapping(0),
+        }
+    }
+
+    async fn feed<H: Handler>(
+        session: &mut Session,
+        handler: &mut H,
+        payload: Vec<u8>,
+    ) -> Result<(), H::Error> {
+        super::reply(session, handler, &mut None, &mut packet(payload)).await
+    }
+
+    fn ed25519_key() -> PrivateKey {
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
+    }
+
+    /// A host certificate for `host_key`, signed by a throwaway CA
+    fn host_certificate(host_key: &PrivateKey) -> Certificate {
+        use ssh_key::certificate::{Builder, CertType};
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut builder = Builder::new_with_random_nonce(
+            &mut rand::rng(),
+            host_key.public_key().clone(),
+            now,
+            now + 3600,
+        )
+        .unwrap();
+        builder.cert_type(CertType::Host).unwrap();
+        builder.valid_principal("localhost").unwrap();
+        builder.sign(&ed25519_key()).unwrap()
+    }
+
+    enum Presents {
+        Key,
+        Certificate,
+        /// The `none` exchange presents no host key
+        Nothing,
+    }
+
+    const REKEY_DATA: &[u8] = b"written while the rekey runs";
+
+    /// A rekey in progress on an authenticated session with one open channel
+    struct Rekey {
+        session: Session,
+        channel: crate::ChannelId,
+        presented: Option<PublicKeyOrCertificate>,
+    }
+
+    /// Starts a rekey with `REKEY_DATA` queued on a channel and plays the
+    /// server side with `ServerKex` up to its NEWKEYS. A `Presents::Nothing`
+    /// rekey completes on the server's KEXINIT and is finished on return
+    async fn start_rekey<H: Handler>(
+        handler: &mut H,
+        previous: Option<PublicKeyOrCertificate>,
+        presents: Presents,
+    ) -> Rekey {
+        // Both sides offer one exchange. The result must not depend on the
+        // default order or the enabled features
+        let kex: &'static [crate::kex::Name] = match presents {
+            Presents::Nothing => &[NONE],
+            Presents::Key | Presents::Certificate => &[crate::kex::CURVE25519],
+        };
+
+        let host_key = ed25519_key();
+        let mut server_config = crate::server::Config::default();
+        server_config.preferred.kex = Cow::Borrowed(kex);
+        let presented = match presents {
+            Presents::Key => Some(host_key.public_key().clone().into()),
+            Presents::Certificate => {
+                let certificate = host_certificate(&host_key);
+                server_config.certificates.push(certificate.clone());
+                Some(certificate.into())
+            }
+            Presents::Nothing => None,
+        };
+        server_config.keys.push(host_key);
+
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(&mut session, crate::Limits::default());
+        let client_config = Arc::get_mut(&mut session.common.config).unwrap();
+        client_config.preferred.kex = Cow::Borrowed(kex);
+        if let Presents::Certificate = presents {
+            client_config.preferred.host_key_certificates = Cow::Borrowed(&[Algorithm::Ed25519]);
+        }
+        session.accepted_server_key = previous;
+        let channel = crate::ChannelId(7);
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.state = EncryptedState::Authenticated;
+        enc.channels.insert(
+            channel,
+            crate::ChannelParams {
+                recipient_channel: 7,
+                sender_channel: channel,
+                recipient_window_size: 1 << 20,
+                sender_window_size: 1 << 20,
+                recipient_maximum_packet_size: 32768,
+                sender_maximum_packet_size: 32768,
+                confirmed: true,
+                wants_reply: false,
+                pending_data: VecDeque::new(),
+                pending_eof: false,
+                pending_close: false,
+                session: true,
+            },
+        );
+
+        session.initiate_rekey().unwrap();
+        session.data(channel, REKEY_DATA).unwrap();
+        assert!(
+            session
+                .common
+                .encrypted
+                .as_ref()
+                .unwrap()
+                .has_pending_data(channel)
+        );
+        let [client_kexinit] = &take_packets(&mut session.common.packet_writer)[..] else {
+            panic!("expected exactly the client's KEXINIT");
+        };
+        let client_kexinit = client_kexinit.clone();
+
+        let mut server = crate::server::kex::ServerKex::new(
+            Arc::new(server_config),
+            session.common.config.client_id.as_kex_hash_bytes(),
+            &SshId::Standard(Cow::Borrowed("SSH-2.0-test")),
+            KexCause::Rekey {
+                strict: false,
+                session_id: CryptoVec::new(),
+            },
+        );
+        let mut server_out = PacketWriter::clear();
+        server.kexinit(&mut server_out).unwrap();
+        let [server_kexinit] = &take_packets(&mut server_out)[..] else {
+            panic!("expected exactly the server's KEXINIT");
+        };
+        feed(&mut session, handler, server_kexinit.clone())
+            .await
+            .unwrap_or_else(|_| panic!("client rejected the server's KEXINIT"));
+
+        let mut server_side = ServerSide;
+        let mut client_kexinit = packet(client_kexinit);
+        let progress = server
+            .step(Some(&mut client_kexinit), &mut server_out, &mut server_side)
+            .await
+            .unwrap();
+        if let KexProgress::NeedsReply { kex: server, .. } = progress {
+            let [client_dh] = &take_packets(&mut session.common.packet_writer)[..] else {
+                panic!("expected exactly one key exchange packet from the client");
+            };
+            let mut client_dh = packet(client_dh.clone());
+            server
+                .step(Some(&mut client_dh), &mut server_out, &mut server_side)
+                .await
+                .unwrap();
+            let [reply, newkeys] = &take_packets(&mut server_out)[..] else {
+                panic!("expected the server's key exchange reply and NEWKEYS");
+            };
+            assert_eq!(newkeys, &[msg::NEWKEYS]);
+            // The client verifies the signature and sends its own NEWKEYS
+            feed(&mut session, handler, reply.clone())
+                .await
+                .unwrap_or_else(|_| panic!("client rejected the server's key exchange reply"));
+            assert_eq!(
+                take_packets(&mut session.common.packet_writer),
+                [vec![msg::NEWKEYS]]
+            );
+            assert!(
+                session
+                    .common
+                    .encrypted
+                    .as_ref()
+                    .unwrap()
+                    .has_pending_data(channel)
+            );
+        }
+
+        Rekey {
+            session,
+            channel,
+            presented,
+        }
+    }
+
+    impl Rekey {
+        /// The server's NEWKEYS completes the rekey
+        async fn finish<H: Handler>(&mut self, handler: &mut H) -> Result<(), H::Error> {
+            feed(&mut self.session, handler, vec![msg::NEWKEYS]).await
+        }
+
+        fn wrote_nothing(&mut self) -> bool {
+            self.session.common.packet_writer.buffer().buffer.is_empty()
+        }
+
+        fn data_pending(&self) -> bool {
+            let enc = self.session.common.encrypted.as_ref().unwrap();
+            enc.has_pending_data(self.channel)
+        }
+    }
+
+    fn some_key() -> Option<PublicKeyOrCertificate> {
+        Some(ed25519_key().public_key().clone().into())
+    }
+
+    /// Control for the rejection tests below
+    #[tokio::test]
+    async fn accepted_rekey_writes_queued_data_under_the_new_keys() {
+        let mut probe = RekeyProbe::default();
+        let mut rekey = start_rekey(&mut probe, some_key(), Presents::Key).await;
+        rekey.finish(&mut probe).await.unwrap();
+
+        assert_eq!(probe.seen.len(), 1);
+        assert!(!rekey.wrote_nothing());
+        assert!(!rekey.data_pending());
+    }
+
+    #[tokio::test]
+    async fn rejected_rekey_writes_nothing_under_the_new_keys() {
+        let mut probe = RekeyProbe::rejecting();
+        let mut rekey = start_rekey(&mut probe, some_key(), Presents::Key).await;
+        let err = rekey.finish(&mut probe).await.unwrap_err();
+
+        assert!(matches!(err, crate::Error::UnknownKey), "{err:?}");
+        assert!(rekey.wrote_nothing());
+        assert!(rekey.data_pending());
+    }
+
+    /// The handler is not asked. There is no accepted key to compare with
+    #[tokio::test]
+    async fn rekey_presenting_a_key_after_none_exchange_is_inconsistent() {
+        let mut probe = RekeyProbe::default();
+        let mut rekey = start_rekey(&mut probe, None, Presents::Key).await;
+        let err = rekey.finish(&mut probe).await.unwrap_err();
+
+        assert!(matches!(err, crate::Error::Inconsistent), "{err:?}");
+        assert!(probe.seen.is_empty());
+        assert!(rekey.wrote_nothing());
+        assert!(rekey.data_pending());
+        assert!(rekey.session.accepted_server_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn none_rekey_skips_the_check_and_keeps_the_accepted_key() {
+        let mut probe = RekeyProbe::default();
+        let previous = ed25519_key().public_key().clone();
+        let rekey = start_rekey(&mut probe, Some(previous.clone().into()), Presents::Nothing).await;
+
+        assert!(rekey.presented.is_none());
+        assert!(probe.seen.is_empty(), "no host key, no check");
+        assert!(!rekey.data_pending());
+        match &rekey.session.accepted_server_key {
+            Some(PublicKeyOrCertificate::PublicKey { key, .. }) => assert_eq!(key, &previous),
+            other => panic!("accepted key changed: {other:?}"),
+        }
+    }
+
+    /// Leaves `check_server_key_rekey` at its default
+    struct DefaultPolicy;
+
+    impl Handler for DefaultPolicy {
+        type Error = crate::Error;
+    }
+
+    #[tokio::test]
+    async fn default_policy_accepts_an_unchanged_identity() {
+        for presents in [Presents::Key, Presents::Certificate] {
+            let mut handler = DefaultPolicy;
+            let mut rekey = start_rekey(&mut handler, some_key(), presents).await;
+            // The check runs on the server's NEWKEYS. Until then the accepted
+            // identity can be set to what the server presented
+            rekey.session.accepted_server_key = rekey.presented.as_ref().map(copy_identity);
+            rekey.finish(&mut handler).await.unwrap();
+
+            assert!(!rekey.data_pending());
+            assert_eq!(rekey.session.accepted_server_key, rekey.presented);
+        }
+    }
+
+    #[tokio::test]
+    async fn default_policy_rejects_a_changed_identity() {
+        let other_certificate = || Some(host_certificate(&ed25519_key()).into());
+        for (previous, presents) in [
+            (some_key(), Presents::Key),
+            (some_key(), Presents::Certificate),
+            (other_certificate(), Presents::Key),
+            (other_certificate(), Presents::Certificate),
+        ] {
+            let mut handler = DefaultPolicy;
+            let expected = previous.as_ref().map(copy_identity);
+            let mut rekey = start_rekey(&mut handler, previous, presents).await;
+            let err = rekey.finish(&mut handler).await.unwrap_err();
+
+            assert!(matches!(err, crate::Error::UnknownKey), "{err:?}");
+            assert!(rekey.wrote_nothing());
+            assert!(rekey.data_pending());
+            assert_eq!(rekey.session.accepted_server_key, expected);
+        }
+    }
+
+    #[test]
+    fn certificate_does_not_equal_its_key() {
+        let host_key = ed25519_key();
+        let key: PublicKeyOrCertificate = host_key.public_key().clone().into();
+        let certificate: PublicKeyOrCertificate = host_certificate(&host_key).into();
+        assert_ne!(key, certificate);
+        assert_eq!(key, copy_identity(&key));
+        assert_eq!(certificate, copy_identity(&certificate));
     }
 
     /// Drives the client event loop on one end of an in-memory stream and
@@ -2847,6 +3270,20 @@ impl Default for Config {
     }
 }
 
+/// The server host key or certificate presented in a rekey, passed to
+/// [`Handler::check_server_key_rekey`]. russh has already verified the
+/// server's signature over the exchange hash
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct RekeyServerKey<'a> {
+    /// Host key or certificate that the server presented in this rekey. A
+    /// certificate is passed alone, without the key embedded in it
+    pub presented: &'a PublicKeyOrCertificate,
+    /// Host key or certificate most recently accepted by
+    /// [`Handler::check_server_key`] or [`Handler::check_server_key_rekey`].
+    pub previous: &'a PublicKeyOrCertificate,
+}
+
 /// A client handler. Note that messages can be received from the
 /// server at any time during a session.
 ///
@@ -2878,6 +3315,9 @@ pub trait Handler: Sized + Send {
     /// The library verifies the key exchange signature before this call,
     /// but it's up to the implementation to decide whether the key or certificate
     /// is trusted.
+    ///
+    /// This runs only for the initial key exchange. Later rekeys call
+    /// [`check_server_key_rekey`](Self::check_server_key_rekey)
     #[allow(unused_variables)]
     fn check_server_key(
         &mut self,
@@ -2886,12 +3326,48 @@ pub trait Handler: Sized + Send {
         async { Ok(false) }
     }
 
-    /// Called when key exchange has completed.
+    /// Called on every completed rekey to check the server's host key or
+    /// certificate.
+    ///
+    /// russh has already verified the server's signature over the exchange
+    /// hash and sent its own NEWKEYS.
+    ///
+    /// # Default policy
+    ///
+    /// The default implementation returns `Ok(presented == previous)`.
+    ///
+    /// RFC 4253 §9 allows the host key to change on a rekey. Override this
+    /// method if your servers rotate host keys during a connection. Keys
+    /// announced through `hostkeys-00@openssh.com` are candidates to accept.
+    /// See [`openssh_ext_host_keys_announced`](Self::openssh_ext_host_keys_announced)
+    /// and [`Handle::hostkeys_prove`].
+    ///
+    /// russh does not validate a certificate's CA signature, validity window
+    /// or principals. A handler that accepts a new host certificate must
+    /// check them here.
+    ///
+    /// # Rejection
+    ///
+    /// `Ok(false)` closes the connection with [`Error::UnknownKey`]. An error
+    /// closes it with that error. [`disconnected`](Self::disconnected)
+    /// receives it as [`DisconnectReason::Error`].
+    fn check_server_key_rekey(
+        &mut self,
+        server_key: RekeyServerKey<'_>,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        let unchanged = server_key.presented == server_key.previous;
+        async move { Ok(unchanged) }
+    }
+
+    /// Called when key exchange has completed, for the initial key
+    /// exchange and for every rekey.
     ///
     /// For the initial key exchange this runs only after
     /// [`check_server_key`](Self::check_server_key) has accepted the server,
-    /// so the shared secret never reaches the application for a server that
-    /// is about to be rejected.
+    /// and for a rekey only after
+    /// [`check_server_key_rekey`](Self::check_server_key_rekey) has accepted
+    /// it, so the shared secret never reaches the application for a server
+    /// that is about to be rejected.
     ///
     /// This callback provides access to the raw shared secret from the KEX,
     /// which is useful for protocols that derive additional keys from the
