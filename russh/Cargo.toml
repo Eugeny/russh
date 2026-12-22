@@ -218,6 +218,9 @@ _bench = ["dep:criterion"]
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["io-util", "rt", "time", "net"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 pageant = { version = "0.2", path = "../pageant" }
 

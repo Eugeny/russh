@@ -956,6 +956,40 @@ impl<F: Future<Output = std::io::Result<()>> + Unpin + Send> Future for RunningS
     }
 }
 
+/// Delay before retrying `accept()` after an error that is not specific to
+/// one connection.
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The listening socket itself is unusable, so retrying `accept()` cannot succeed.
+fn is_fatal_accept_error(e: &std::io::Error) -> bool {
+    // EINVAL: the socket is not listening.
+    if e.kind() == std::io::ErrorKind::InvalidInput {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) {
+        return true;
+    }
+    false
+}
+
+/// The error belongs to the connection that was being accepted (see `accept(2)`),
+/// so the next `accept()` can be tried right away.
+fn is_connection_accept_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionAborted
+            | ConnectionReset
+            | ConnectionRefused
+            | Interrupted
+            | TimedOut
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+    )
+}
+
 /// Trait used to create new handlers when clients connect.
 pub trait Server {
     /// The type of handlers.
@@ -1045,7 +1079,21 @@ pub trait Server {
                                 });
                             }
                             Err(e) => {
-                                return Err(e);
+                                if is_fatal_accept_error(&e) {
+                                    return Err(e);
+                                }
+                                warn!("accept() failed: {e}");
+                                if !is_connection_accept_error(&e) {
+                                    // Most likely out of file descriptors or memory:
+                                    // wait for some to be freed instead of spinning.
+                                    tokio::select! {
+                                        _ = shutdown_rx.recv() => {
+                                            debug!("Server shutdown requested");
+                                            return Ok(());
+                                        },
+                                        _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                                    }
+                                }
                             }
                         }
                     },
