@@ -325,9 +325,40 @@ pub trait Handler: Sized {
         async { Ok(Auth::reject()) }
     }
 
-    /// Check authentication using an OpenSSH certificate. This method
-    /// is called after the signature has been verified and key
-    /// ownership has been confirmed.
+    /// Check authentication using an OpenSSH certificate.
+    ///
+    /// The default implementation rejects every certificate.
+    ///
+    /// # russh itself checks that:
+    ///
+    /// * The certificate is a user certificate.
+    /// * The current time is within its validity window.
+    /// * The CA signature is valid for the CA key embedded in the
+    ///   certificate.
+    /// * The client owns the certified private key.
+    ///
+    /// # What you must check
+    ///
+    /// * The signing CA is trusted: [`Certificate::validate`]
+    /// * The certificate is valid for `user`: [`Certificate::valid_principals`]
+    /// * Every critical option is enforced: [`Certificate::critical_options`]
+    ///
+    /// Russh does not automatically apply [`Certificate::extensions`] such as
+    /// `permit-pty`.
+    ///
+    /// ```no_run
+    /// # use russh::keys::{Certificate, HashAlg, PublicKey};
+    /// # use russh::server::Auth;
+    /// fn check(ca: &PublicKey, user: &str, cert: &Certificate) -> Auth {
+    ///     let trusted = cert.validate([&ca.fingerprint(HashAlg::Sha256)]).is_ok();
+    ///     let principal_ok = cert.valid_principals().iter().any(|p| p == user);
+    ///     if trusted && principal_ok && cert.critical_options().is_empty() {
+    ///         Auth::Accept
+    ///     } else {
+    ///         Auth::reject()
+    ///     }
+    /// }
+    /// ```
     ///
     /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
     /// except if this method takes more than that.

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use russh::keys::Certificate;
 use russh::server::{Msg, Server as _, Session, VerifiedPublicKey};
 use russh::*;
 use tokio::net::TcpListener;
@@ -95,14 +94,6 @@ impl server::Handler for Server {
         &mut self,
         _: &str,
         _key: VerifiedPublicKey<'_>,
-    ) -> Result<server::Auth, Self::Error> {
-        Ok(server::Auth::Accept)
-    }
-
-    async fn auth_openssh_certificate(
-        &mut self,
-        _user: &str,
-        _certificate: &Certificate,
     ) -> Result<server::Auth, Self::Error> {
         Ok(server::Auth::Accept)
     }
