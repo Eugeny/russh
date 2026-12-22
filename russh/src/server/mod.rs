@@ -1301,7 +1301,26 @@ async fn reply<H: Handler + Send>(
         }
     }
 
+    // A re-key starts only once the client is authenticated. Before, OpenSSH
+    // answers a KEXINIT with UNIMPLEMENTED, and so does the server here, so
+    // that an unauthenticated client cannot make it run key exchanges.
     if pkt.buffer.first() == Some(&msg::KEXINIT) && session.kex == SessionKexState::Idle {
+        if let Some(enc) = session.common.encrypted.as_mut()
+            && !matches!(
+                enc.state,
+                EncryptedState::InitCompression | EncryptedState::Authenticated
+            )
+        {
+            use ssh_encoding::Encode;
+            let seqn = pkt.seqn.0.wrapping_sub(1); // was incremented after read()
+            push_packet!(enc.write, {
+                msg::UNIMPLEMENTED
+                    .encode(&mut enc.write)
+                    .map_err(crate::Error::from)?;
+                seqn.encode(&mut enc.write).map_err(crate::Error::from)?;
+            });
+            return Ok(());
+        }
         // Not currently in a rekey but received KEXINIT
         info!("Client has initiated re-key");
         session.begin_rekey()?;
