@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.66.2"
+version = "0.67.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "russh-config"
-version = "0.65.3"
+version = "0.67.0"
 dependencies = [
  "futures",
  "globset",
