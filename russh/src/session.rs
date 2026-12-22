@@ -149,6 +149,14 @@ impl<C> CommonSession<C> {
             .is_some_and(|channel| channel.confirmed)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn is_session_channel(&self, channel: ChannelId) -> bool {
+        self.encrypted
+            .as_ref()
+            .and_then(|enc| enc.channels.get(&channel))
+            .is_some_and(|channel| channel.session)
+    }
+
     /// `CHANNEL_OPEN_CONFIRMATION` and `CHANNEL_OPEN_FAILURE` are only valid
     /// as the reply to a local open that is still waiting for one. Channels
     /// opened by the peer are inserted already confirmed, so they never match.
@@ -796,6 +804,7 @@ impl Encrypted {
                     recipient_maximum_packet_size: 0,
                     confirmed: false,
                     wants_reply: false,
+                    session: false,
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
@@ -925,6 +934,7 @@ mod tests {
             sender_maximum_packet_size: 1024,
             confirmed: true,
             wants_reply: false,
+            session: false,
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
@@ -979,6 +989,7 @@ mod tests {
             sender_maximum_packet_size: 1024,
             confirmed: true,
             wants_reply: false,
+            session: false,
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,

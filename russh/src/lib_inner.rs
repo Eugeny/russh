@@ -468,7 +468,9 @@ impl ChannelId {
 impl Decode for ChannelId {
     type Error = ssh_encoding::Error;
 
-    fn decode(reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>) -> Result<Self, Self::Error> {
+    fn decode(
+        reader: &mut ssh_encoding::Decoder<impl ssh_encoding::Reader>,
+    ) -> Result<Self, Self::Error> {
         Ok(Self(u32::decode(reader)?))
     }
 }
@@ -508,6 +510,8 @@ pub(crate) struct ChannelParams {
     pub confirmed: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     wants_reply: bool,
+    /// The peer opened this channel with type `session`
+    session: bool,
     /// (buffer, extended stream #, data offset in buffer)
     pending_data: std::collections::VecDeque<(bytes::Bytes, Option<u32>, usize)>,
     pending_eof: bool,

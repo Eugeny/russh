@@ -1695,6 +1695,12 @@ impl Session {
                     // was denied): drop it without invoking any handler callback.
                     return Ok(());
                 }
+                if !self.common.is_session_channel(channel_num) {
+                    // RFC 4254 section 6 defines every request below for session channels only
+                    debug!("rejecting {req_type} request on non-session channel {channel_num:?}");
+                    self.channel_failure(channel_num)?;
+                    return Ok(());
+                }
                 match req_type.as_str() {
                     "pty-req" => {
                         let term = map_err!(String::decode(r))?;
@@ -2138,6 +2144,7 @@ impl Session {
             sender_maximum_packet_size: self.common.config.maximum_packet_size,
             confirmed: true,
             wants_reply: false,
+            session: matches!(msg.typ, ChannelType::Session),
             pending_data: std::collections::VecDeque::new(),
             pending_eof: false,
             pending_close: false,
