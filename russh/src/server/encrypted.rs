@@ -778,14 +778,86 @@ mod tests {
         assert!(!handler.exec_called, "exec_request fired after channel_close");
     }
 
+    #[tokio::test]
+    async fn local_close_delivers_peer_reply_once() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        session
+            .channels
+            .insert(channel, crate::channels::ChannelRef::new(tx));
+        let mut handler = ChannelCallbackProbe::default();
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+
+        // A premature close must not retire an unconfirmed open.
+        session.process_packet(&mut handler, &close).await.unwrap();
+        assert!(session.common.is_pending_channel_open(channel));
+        let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
+        for n in [channel.0, 100, 32768, 32768] {
+            n.encode(&mut confirmation).unwrap();
+        }
+        session
+            .process_packet(&mut handler, &confirmation)
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(ChannelMsg::Open { .. })));
+
+        session.close(channel).unwrap();
+        let sent = session.common.encrypted.as_ref().unwrap().write.len();
+        session.close(channel).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        assert!(!session.channels.contains_key(&channel));
+        assert!(matches!(rx.try_recv(), Ok(ChannelMsg::Close)));
+        assert!(rx.is_closed());
+        assert_eq!(handler.close_count, 1);
+        assert_eq!(session.common.encrypted.as_ref().unwrap().write.len(), sent);
+        let enc = session.common.encrypted.as_mut().unwrap();
+        assert!(enc.closing_channels.is_empty());
+        enc.last_channel_id = Wrapping(0);
+        assert_eq!(enc.new_channel_id(), channel);
+    }
+
+    #[tokio::test]
+    async fn local_close_releases_dropped_receiver_before_reply() {
+        let mut session = test_authenticated_session();
+        let mut handler = ChannelCallbackProbe::default();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
+        for n in [channel.0, 100, 32768, 32768] {
+            n.encode(&mut confirmation).unwrap();
+        }
+        session
+            .process_packet(&mut handler, &confirmation)
+            .await
+            .unwrap();
+        session.close(channel).unwrap();
+        assert!(!session.channels.contains_key(&channel));
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        assert_eq!(handler.close_count, 1);
+    }
+
     #[derive(Default)]
     struct ChannelCallbackProbe {
+        close_count: usize,
         exec_called: bool,
         window_adjusted_called: bool,
     }
 
     impl Handler for ChannelCallbackProbe {
         type Error = Error;
+
+        async fn channel_close(
+            &mut self,
+            _channel: ChannelId,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.close_count += 1;
+            Ok(())
+        }
 
         async fn exec_request(
             &mut self,
@@ -949,6 +1021,7 @@ mod tests {
             server_mac: mac::NONE,
             session_id: CryptoVec::new(),
             channels: std::collections::HashMap::new(),
+            closing_channels: Default::default(),
             last_channel_id: Wrapping(0),
             write: Vec::new(),
             write_cursor: 0,
@@ -1528,12 +1601,8 @@ impl Session {
             msg::CHANNEL_CLOSE => {
                 let channel_num = map_err!(ChannelId::decode(r))?;
                 map_err!(ensure_end(r))?;
-                if !self.common.is_established_channel(channel_num) {
+                if !self.common.receive_channel_close(channel_num)? {
                     return Ok(());
-                }
-                if let Some(ref mut enc) = self.common.encrypted {
-                    // Reply with CHANNEL_CLOSE per RFC 4254 Section 5.3.
-                    enc.close_from_peer(channel_num)?;
                 }
                 // Forward the close to the channel before removing it, so that
                 // consumers waiting on `Channel::wait()` receive an explicit

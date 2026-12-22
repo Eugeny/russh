@@ -1149,11 +1149,7 @@ impl Session {
 
     /// Close a channel.
     pub fn close(&mut self, channel: ChannelId) -> Result<(), Error> {
-        if let Some(ref mut enc) = self.common.encrypted {
-            enc.close(channel)
-        } else {
-            unreachable!()
-        }
+        self.common.close_channel(channel, &mut self.channels)
     }
 
     /// Send EOF to a channel
@@ -1642,6 +1638,7 @@ mod tests {
                     server_mac: mac::NONE,
                     session_id: CryptoVec::new(),
                     channels: HashMap::new(),
+                    closing_channels: Default::default(),
                     last_channel_id: Wrapping(0),
                     write: Vec::new(),
                     write_cursor: 0,

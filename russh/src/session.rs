@@ -13,7 +13,7 @@
 // limitations under the License.
 //
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::mem::replace;
 use std::num::Wrapping;
@@ -46,6 +46,9 @@ pub(crate) struct Encrypted {
     pub server_mac: mac::Name,
     pub session_id: CryptoVec,
     pub channels: HashMap<ChannelId, ChannelParams>,
+    // A local CLOSE retires flow control and buffers, but the channel number
+    // stays reserved until the peer replies (RFC 4254, section 5.3).
+    pub closing_channels: HashSet<ChannelId>,
     pub last_channel_id: Wrapping<u32>,
     // Non-sensitive packet assembly buffer, analogous to
     // OpenSSH sshbuf (output side).  Not mlocked because it
@@ -135,18 +138,49 @@ impl<C> CommonSession<C> {
             .is_some_and(Encrypted::has_any_pending_data)
     }
 
-    /// Channel-scoped messages (`CHANNEL_DATA`, `CHANNEL_EOF`, `CHANNEL_CLOSE`,
-    /// `CHANNEL_REQUEST`, ...) operate on an already-open channel. An
-    /// authenticated peer must not be able to drive channel callbacks
+    /// Channel-scoped messages (`CHANNEL_DATA`, `CHANNEL_EOF`, `CHANNEL_REQUEST`,
+    /// ...) operate on an already-open channel. An authenticated peer
+    /// must not be able to drive channel callbacks
     /// (`data`, `exit_status`, `channel_close`, ...) for a recipient id that
     /// was never opened or whose local open is still waiting for peer
-    /// confirmation. The encrypted channel table is authoritative for the SSH
-    /// protocol state.
+    /// confirmation. Only a CLOSE reply may refer to a locally closed channel.
     pub(crate) fn is_established_channel(&self, channel: ChannelId) -> bool {
         self.encrypted
             .as_ref()
             .and_then(|enc| enc.channels.get(&channel))
             .is_some_and(|channel| channel.confirmed)
+    }
+
+    /// A dropped channel stream has no reader to notify. Keep live readers
+    /// until the peer's CLOSE can be delivered to them.
+    pub(crate) fn close_channel(
+        &mut self,
+        channel: ChannelId,
+        handles: &mut HashMap<ChannelId, crate::channels::ChannelRef>,
+    ) -> Result<(), crate::Error> {
+        let enc = self.encrypted.as_mut().ok_or(crate::Error::Inconsistent)?;
+        enc.close(channel)?;
+        if handles.get(&channel).is_some_and(|ch| ch.is_closed()) {
+            handles.remove(&channel);
+        }
+        Ok(())
+    }
+
+    /// Accept a peer CLOSE once, whether it initiates or completes the handshake.
+    pub(crate) fn receive_channel_close(&mut self, channel: ChannelId) -> Result<bool, crate::Error> {
+        let Some(enc) = self.encrypted.as_mut() else {
+            return Ok(false);
+        };
+        if enc.closing_channels.remove(&channel) {
+            return Ok(true);
+        }
+        if !enc.channels.get(&channel).is_some_and(|ch| ch.confirmed) {
+            return Ok(false);
+        }
+        // A peer-initiated close must not wait for queued output.
+        enc.byte(channel, msg::CHANNEL_CLOSE)?;
+        enc.channels.remove(&channel);
+        Ok(true)
     }
 
     /// `CHANNEL_OPEN_CONFIRMATION` and `CHANNEL_OPEN_FAILURE` are only valid
@@ -189,6 +223,7 @@ impl<C> CommonSession<C> {
             session_id: newkeys.session_id,
             state,
             channels: HashMap::new(),
+            closing_channels: Default::default(),
             last_channel_id: Wrapping(1),
             write: Vec::new(),
             write_cursor: 0,
@@ -299,14 +334,10 @@ impl Encrypted {
             channel.pending_close = true;
         } else {
             self.byte(channel, msg::CHANNEL_CLOSE)?;
-            self.channels.remove(&channel);
+            if self.channels.remove(&channel).is_some_and(|ch| ch.confirmed) {
+                self.closing_channels.insert(channel);
+            }
         }
-        Ok(())
-    }
-
-    pub(crate) fn close_from_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        self.byte(channel, msg::CHANNEL_CLOSE)?;
-        self.channels.remove(&channel);
         Ok(())
     }
 
@@ -772,37 +803,34 @@ impl Encrypted {
     }
 
     pub fn new_channel_id(&mut self) -> ChannelId {
-        self.last_channel_id += Wrapping(1);
-        while self
-            .channels
-            .contains_key(&ChannelId(self.last_channel_id.0))
-        {
-            self.last_channel_id += Wrapping(1)
-        }
-        ChannelId(self.last_channel_id.0)
-    }
-    pub fn new_channel(&mut self, window_size: u32, maxpacket: u32) -> ChannelId {
         loop {
             self.last_channel_id += Wrapping(1);
-            if let std::collections::hash_map::Entry::Vacant(vacant_entry) =
-                self.channels.entry(ChannelId(self.last_channel_id.0))
-            {
-                vacant_entry.insert(ChannelParams {
-                    recipient_channel: 0,
-                    sender_channel: ChannelId(self.last_channel_id.0),
-                    sender_window_size: window_size,
-                    recipient_window_size: 0,
-                    sender_maximum_packet_size: maxpacket,
-                    recipient_maximum_packet_size: 0,
-                    confirmed: false,
-                    wants_reply: false,
-                    pending_data: std::collections::VecDeque::new(),
-                    pending_eof: false,
-                    pending_close: false,
-                });
-                return ChannelId(self.last_channel_id.0);
+            let id = ChannelId(self.last_channel_id.0);
+            if !self.channels.contains_key(&id) && !self.closing_channels.contains(&id) {
+                return id;
             }
         }
+    }
+
+    pub fn new_channel(&mut self, window_size: u32, maxpacket: u32) -> ChannelId {
+        let id = self.new_channel_id();
+        self.channels.insert(
+            id,
+            ChannelParams {
+                recipient_channel: 0,
+                sender_channel: id,
+                sender_window_size: window_size,
+                recipient_window_size: 0,
+                sender_maximum_packet_size: maxpacket,
+                recipient_maximum_packet_size: 0,
+                confirmed: false,
+                wants_reply: false,
+                pending_data: std::collections::VecDeque::new(),
+                pending_eof: false,
+                pending_close: false,
+            },
+        );
+        id
     }
 }
 
@@ -897,6 +925,7 @@ mod tests {
             server_mac: mac::NONE,
             session_id: CryptoVec::new(),
             channels: HashMap::new(),
+            closing_channels: Default::default(),
             last_channel_id: Wrapping(0),
             write: Vec::new(),
             write_cursor: 0,
@@ -1024,6 +1053,21 @@ mod tests {
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
         assert!(!encrypted.channels.contains_key(&channel_id));
+        assert!(encrypted.closing_channels.contains(&channel_id));
+    }
+
+    #[test]
+    fn channel_close_reserves_id_until_reply() {
+        let mut enc = test_encrypted();
+        let id = ChannelId(1);
+        enc.channels.insert(id, test_ready_channel(id, 42));
+        enc.close(id).unwrap();
+        enc.close(id).unwrap();
+        enc.eof(id).unwrap();
+        assert_eq!(packet_types(&enc.write), vec![msg::CHANNEL_CLOSE]);
+        assert_ne!(enc.new_channel_id(), id);
+        enc.last_channel_id = Wrapping(0);
+        assert_ne!(enc.new_channel(1024, 1024), id);
     }
 
     #[test]
