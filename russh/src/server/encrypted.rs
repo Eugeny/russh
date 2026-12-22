@@ -26,6 +26,7 @@ use signature::Verifier;
 use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{PublicKey, Signature};
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 use super::*;
 use crate::helpers::{AlgorithmExt, NameList};
@@ -952,6 +953,7 @@ mod tests {
             last_channel_id: Wrapping(0),
             write: Vec::new(),
             write_cursor: 0,
+            write_sensitive: false,
             last_rekey: russh_util::time::Instant::now(),
             server_compression: Compression::None,
             client_compression: Compression::None,
@@ -1031,9 +1033,9 @@ impl Encrypted {
                 auth_user.clear();
                 auth_user.push_str(&user);
                 let change = map_err!(u8::decode(r))? != 0;
-                let password = map_err!(String::decode(r))?;
+                let password = Zeroizing::new(map_err!(String::decode(r))?);
                 if change {
-                    let _new_password = map_err!(String::decode(r))?;
+                    let _new_password = Zeroizing::new(map_err!(String::decode(r))?);
                 }
                 map_err!(ensure_end(r))?;
                 let auth = if change {

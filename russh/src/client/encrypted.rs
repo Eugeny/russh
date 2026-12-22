@@ -19,6 +19,7 @@ use bytes::Bytes;
 use log::{debug, error, info, trace, warn};
 use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{Algorithm, PublicKey, Signature};
+use zeroize::Zeroizing;
 
 use super::IncomingSshPacket;
 use crate::auth::AuthRequest;
@@ -261,7 +262,7 @@ impl Session {
                                     .map_err(|_| crate::Error::SendError)?;
 
                                 // wait for response from handler
-                                let responses = loop {
+                                let responses = Zeroizing::new(loop {
                                     match self.receiver.recv().await {
                                         Some(Msg::AuthInfoResponse { responses }) => {
                                             break responses;
@@ -269,7 +270,7 @@ impl Session {
                                         None => return Err(crate::Error::RecvError.into()),
                                         _ => {}
                                     }
-                                };
+                                });
                                 // write responses
                                 enc.client_send_auth_response(&responses)?;
                                 return Ok(());
@@ -1252,6 +1253,7 @@ mod tests {
             last_channel_id: Wrapping(0),
             write: Vec::new(),
             write_cursor: 0,
+            write_sensitive: false,
             last_rekey: russh_util::time::Instant::now(),
             server_compression: Compression::None,
             client_compression: Compression::None,
@@ -1273,6 +1275,99 @@ mod tests {
             cursor = payload_end;
         }
         payloads
+    }
+
+    /// The bytes an emptied buffer still holds in its allocation.
+    fn residue(buf: &mut Vec<u8>, len: usize) -> Vec<u8> {
+        assert!(buf.is_empty());
+        assert!(buf.capacity() >= len);
+        // SAFETY: `len` bytes were written to this allocation before the
+        // buffer was emptied, emptying it does not reallocate, and `u8` has
+        // no drop glue, so the first `len` bytes are initialized.
+        unsafe { buf.set_len(len) };
+        let residue = buf.clone();
+        buf.clear();
+        residue
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn flush(encrypted: &mut Encrypted) {
+        let mut writer = crate::sshbuffer::PacketWriter::clear();
+        encrypted
+            .flush(&crate::Limits::default(), &mut writer, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn password_is_wiped_from_the_write_buffer_once_sent() {
+        let secret = b"correct horse battery staple";
+        let mut encrypted = test_encrypted();
+        encrypted
+            .write_auth_request(
+                "alice",
+                &auth::Method::Password {
+                    password: String::from_utf8(secret.to_vec()).unwrap(),
+                },
+            )
+            .unwrap();
+        assert!(contains(&encrypted.write, secret));
+        let len = encrypted.write.len();
+
+        flush(&mut encrypted);
+
+        assert!(!encrypted.write_sensitive);
+        assert!(!contains(&residue(&mut encrypted.write, len), secret));
+    }
+
+    #[test]
+    fn keyboard_interactive_responses_are_wiped_from_the_write_buffer_once_sent() {
+        let secret = b"correct horse battery staple";
+        let mut encrypted = test_encrypted();
+        encrypted
+            .client_send_auth_response(&[String::from_utf8(secret.to_vec()).unwrap()])
+            .unwrap();
+        assert!(contains(&encrypted.write, secret));
+        let len = encrypted.write.len();
+
+        flush(&mut encrypted);
+
+        assert!(!encrypted.write_sensitive);
+        assert!(!contains(&residue(&mut encrypted.write, len), secret));
+    }
+
+    #[test]
+    fn staging_a_second_secret_wipes_the_allocation_it_outgrows() {
+        let secret = b"correct horse battery staple";
+        let mut encrypted = test_encrypted();
+        encrypted
+            .client_send_auth_response(&[String::from_utf8(secret.to_vec()).unwrap()])
+            .unwrap();
+        let len = encrypted.write.len();
+
+        let room = encrypted.write.capacity();
+        let mut outgrown = crate::session::move_wiping(&mut encrypted.write, room);
+        assert!(contains(&encrypted.write, secret));
+        assert!(!contains(&residue(&mut outgrown, len), secret));
+
+        // Too large for the room left, so staging it has to move the buffer.
+        let moved_from = encrypted.write.as_ptr();
+        let second = "x".repeat(encrypted.write.capacity());
+        encrypted.client_send_auth_response(&[second]).unwrap();
+        assert_ne!(encrypted.write.as_ptr(), moved_from);
+        assert!(contains(&encrypted.write, secret));
+        assert!(encrypted.write_sensitive);
+    }
+
+    #[test]
+    fn ordinary_packets_do_not_mark_the_write_buffer_sensitive() {
+        let mut encrypted = test_encrypted();
+        encrypted
+            .write_auth_request("alice", &auth::Method::None)
+            .unwrap();
+        assert!(!encrypted.write_sensitive);
     }
 
     #[test]
@@ -1539,6 +1634,9 @@ impl Encrypted {
                     true
                 }
                 auth::Method::Password { ref password } => {
+                    // Room for the whole request, so that the password is
+                    // written once and never moved.
+                    self.stage_sensitive(user.len() + password.len() + 64);
                     user.encode(&mut self.write)?;
                     "ssh-connection".encode(&mut self.write)?;
                     "password".encode(&mut self.write)?;
@@ -1755,6 +1853,9 @@ impl Encrypted {
     }
 
     fn client_send_auth_response(&mut self, responses: &[String]) -> Result<(), crate::Error> {
+        // Responses are often passwords or one-time codes. Room for all of
+        // them, so that none is moved while the next one is written.
+        self.stage_sensitive(responses.iter().map(|r| r.len() + 4).sum::<usize>() + 16);
         push_packet!(self.write, {
             msg::USERAUTH_INFO_RESPONSE.encode(&mut self.write)?;
             (responses.len().try_into().unwrap_or(0) as u32).encode(&mut self.write)?; // number of responses

@@ -24,6 +24,7 @@ use bytes::Bytes;
 use log::{debug, trace};
 use ssh_encoding::Encode;
 use tokio::sync::oneshot;
+use zeroize::Zeroize;
 
 use crate::cipher::OpeningKey;
 use crate::client::GexParams;
@@ -47,11 +48,15 @@ pub(crate) struct Encrypted {
     pub session_id: CryptoVec,
     pub channels: HashMap<ChannelId, ChannelParams>,
     pub last_channel_id: Wrapping<u32>,
-    // Non-sensitive packet assembly buffer, analogous to
-    // OpenSSH sshbuf (output side).  Not mlocked because it
-    // holds only protocol framing and ciphertext.
+    // Packet assembly buffer, analogous to OpenSSH sshbuf (output
+    // side). Not mlocked. It holds cleartext payloads until they are
+    // flushed, so `write_sensitive` marks the ones that must be wiped.
     pub write: Vec<u8>,
     pub write_cursor: usize,
+    /// `write` holds an authentication secret (a password or a
+    /// keyboard-interactive response) that has to be wiped, not just
+    /// truncated, once it has been sent.
+    pub write_sensitive: bool,
     pub last_rekey: russh_util::time::Instant,
     pub server_compression: crate::compression::Compression,
     pub client_compression: crate::compression::Compression,
@@ -200,6 +205,7 @@ impl<C> CommonSession<C> {
             last_channel_id: Wrapping(1),
             write: Vec::new(),
             write_cursor: 0,
+            write_sensitive: false,
             last_rekey: russh_util::time::Instant::now(),
             server_compression: newkeys.names.server_compression,
             client_compression: newkeys.names.client_compression,
@@ -282,7 +288,54 @@ impl<C> CommonSession<C> {
     }
 }
 
+/// Moves `buf` to an allocation with room for `additional` more bytes and
+/// returns the old one, wiped and empty.
+pub(crate) fn move_wiping(buf: &mut Vec<u8>, additional: usize) -> Vec<u8> {
+    let mut old = std::mem::replace(buf, Vec::with_capacity(buf.len() + additional));
+    buf.extend_from_slice(&old);
+    old.zeroize();
+    old
+}
+
+impl Drop for Encrypted {
+    fn drop(&mut self) {
+        // The connection can end before a staged secret was flushed.
+        if self.write_sensitive {
+            self.write.zeroize();
+        }
+    }
+}
+
 impl Encrypted {
+    /// Empties the packet assembly buffer once everything in it was sent.
+    ///
+    /// Truncating leaves the bytes in the allocation, so a buffer that
+    /// held an authentication secret is overwritten first.
+    pub(crate) fn clear_write(&mut self) {
+        self.write_cursor = 0;
+        if std::mem::take(&mut self.write_sensitive) {
+            // Wipes the whole capacity and leaves the vector empty.
+            self.write.zeroize();
+        } else {
+            self.write.clear();
+        }
+    }
+
+    /// Marks the packet assembly buffer as holding a secret and makes room
+    /// for `additional` more bytes of it.
+    ///
+    /// `Vec` grows by moving to a new allocation and freeing the old one
+    /// as it is. When a secret is already staged, the move is done here
+    /// instead, so that the old allocation is wiped.
+    pub(crate) fn stage_sensitive(&mut self, additional: usize) {
+        if self.write_sensitive && self.write.capacity() - self.write.len() < additional {
+            drop(move_wiping(&mut self.write, additional));
+        } else {
+            self.write.reserve(additional);
+        }
+        self.write_sensitive = true;
+    }
+
     pub fn byte(&mut self, channel: ChannelId, msg: u8) -> Result<(), crate::Error> {
         if let Some(channel) = self.channels.get(&channel) {
             push_packet!(self.write, {
@@ -747,8 +800,7 @@ impl Encrypted {
         }
         if self.write_cursor >= self.write.len() {
             // If all packets have been written, clear.
-            self.write_cursor = 0;
-            self.write.clear();
+            self.clear_write();
         }
 
         if self.kex.skip_exchange() {
@@ -909,6 +961,7 @@ mod tests {
             last_channel_id: Wrapping(0),
             write: Vec::new(),
             write_cursor: 0,
+            write_sensitive: false,
             last_rekey: russh_util::time::Instant::now(),
             server_compression: Compression::None,
             client_compression: Compression::None,
