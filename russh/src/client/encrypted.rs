@@ -192,8 +192,13 @@ impl Session {
                         }
                         Some((&msg::USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK, r)) => {
                             let mut r = map_err!(Decoder::new(r))?;
-                            if let Some(auth::CurrentRequest::GssapiWithMic) = auth_request.current
-                            {
+                            if let Some(expect) = auth_request.gssapi_expect() {
+                                // Nothing reads an unrequested reply, and the reply
+                                // queue is unbounded
+                                if *expect != auth::GssapiExpect::Response {
+                                    return Err(crate::Error::Inconsistent.into());
+                                }
+                                *expect = auth::GssapiExpect::Nothing;
                                 debug!("userauth_gssapi_response");
                                 let selected_mechanism = map_err!(Bytes::decode(&mut r))?.to_vec();
                                 map_err!(ensure_end(&r))?;
@@ -383,8 +388,8 @@ impl Session {
                         }
                         Some((&msg::USERAUTH_GSSAPI_TOKEN, r)) => {
                             let mut r = map_err!(Decoder::new(r))?;
-                            if let Some(auth::CurrentRequest::GssapiWithMic) = auth_request.current
-                            {
+                            if let Some(expect @ auth::GssapiExpect::Token) = auth_request.gssapi_expect() {
+                                *expect = auth::GssapiExpect::Nothing;
                                 debug!("userauth_gssapi_token");
                                 let token = map_err!(Bytes::decode(&mut r))?.to_vec();
                                 map_err!(ensure_end(&r))?;
@@ -401,8 +406,8 @@ impl Session {
                         }
                         Some((&msg::USERAUTH_GSSAPI_ERROR, r)) => {
                             let mut r = map_err!(Decoder::new(r))?;
-                            if let Some(auth::CurrentRequest::GssapiWithMic) = auth_request.current
-                            {
+                            if let Some(expect @ auth::GssapiExpect::Token) = auth_request.gssapi_expect() {
+                                *expect = auth::GssapiExpect::ErrTok;
                                 let major_status = map_err!(u32::decode(&mut r))?;
                                 let minor_status = map_err!(u32::decode(&mut r))?;
                                 let message = map_err!(String::decode(&mut r))?;
@@ -426,8 +431,8 @@ impl Session {
                         }
                         Some((&msg::USERAUTH_GSSAPI_ERRTOK, r)) => {
                             let mut r = map_err!(Decoder::new(r))?;
-                            if let Some(auth::CurrentRequest::GssapiWithMic) = auth_request.current
-                            {
+                            if let Some(expect @ (auth::GssapiExpect::Token | auth::GssapiExpect::ErrTok)) = auth_request.gssapi_expect() {
+                                *expect = auth::GssapiExpect::Nothing;
                                 let token = map_err!(Bytes::decode(&mut r))?.to_vec();
                                 map_err!(ensure_end(&r))?;
                                 warn!("userauth_gssapi_errtok ({} bytes)", token.len());
@@ -1656,6 +1661,13 @@ impl Encrypted {
     }
 
     pub(crate) fn client_send_gssapi_token(&mut self, token: &[u8]) -> Result<(), crate::Error> {
+        // The server owes a reply to this token
+        #[allow(clippy::collapsible_if)]
+        if let EncryptedState::WaitingAuthRequest(ref mut auth_request) = self.state {
+            if let Some(expect) = auth_request.gssapi_expect() {
+                *expect = auth::GssapiExpect::Token;
+            }
+        }
         push_packet!(self.write, {
             msg::USERAUTH_GSSAPI_TOKEN.encode(&mut self.write)?;
             token.encode(&mut self.write)?;

@@ -181,6 +181,9 @@ pub enum Msg {
     /// abandons that attempt and goes back to its main loop, so the next
     /// authentication request gets through.
     SignFailed,
+    /// The [`GssapiAuthenticator`][auth::GssapiAuthenticator] failed. The
+    /// session stops accepting replies for the `gssapi-with-mic` exchange
+    AuthGssapiFailed,
     ChannelOpenSession {
         channel_ref: ChannelRef,
     },
@@ -662,13 +665,27 @@ impl<H: Handler> Handle<H> {
                 }) => {
                     let step = authenticator
                         .gssapi_step(Some(selected_mechanism), None, mic_data)
-                        .await?;
+                        .await;
+                    let step = match step {
+                        Ok(step) => step,
+                        Err(e) => {
+                            self.abandon_gssapi_request().await;
+                            return Err(e);
+                        }
+                    };
                     self.send_gssapi_step(step).await?;
                 }
                 Some(Reply::AuthGssapiToken { token, mic_data }) => {
                     let step = authenticator
                         .gssapi_step(None, Some(token), mic_data)
-                        .await?;
+                        .await;
+                    let step = match step {
+                        Ok(step) => step,
+                        Err(e) => {
+                            self.abandon_gssapi_request().await;
+                            return Err(e);
+                        }
+                    };
                     self.send_gssapi_step(step).await?;
                 }
                 Some(Reply::AuthGssapiError { error }) => {
@@ -683,6 +700,12 @@ impl<H: Handler> Handle<H> {
                 _ => {}
             }
         }
+    }
+
+    async fn abandon_gssapi_request(&mut self) {
+        // A send error means that the session is gone. The caller needs the
+        // authenticator's error
+        let _ = self.sender.send(Msg::AuthGssapiFailed).await;
     }
 
     async fn send_gssapi_step(&mut self, step: auth::GssapiStep) -> Result<(), crate::SendError> {
@@ -1661,6 +1684,16 @@ impl Session {
             }
             Msg::Signed { .. } | Msg::SignFailed => {}
             Msg::AuthInfoResponse { .. } => {}
+            Msg::AuthGssapiFailed => {
+                #[allow(clippy::collapsible_if)]
+                if let Some(ref mut enc) = self.common.encrypted {
+                    if let EncryptedState::WaitingAuthRequest(ref mut auth_request) = enc.state {
+                        if auth_request.gssapi_expect().is_some() {
+                            auth_request.current = None;
+                        }
+                    }
+                }
+            }
             Msg::AuthGssapiToken { token } => {
                 if let Some(ref mut enc) = self.common.encrypted {
                     enc.client_send_gssapi_token(&token)?;
@@ -2362,6 +2395,182 @@ mod tests {
         ));
         assert!(matches!(replies.try_recv(), Ok(Reply::AuthFailure { .. })));
         assert!(replies.try_recv().is_err());
+    }
+
+    fn gssapi_session() -> (
+        Session,
+        tokio::sync::mpsc::Sender<Msg>,
+        tokio::sync::mpsc::UnboundedReceiver<Reply>,
+    ) {
+        let (mut session, sender, replies) = keyboard_interactive_session();
+        let method = Method::GssapiWithMic {
+            mechanism_oids: vec![],
+        };
+        session.common.encrypted.as_mut().unwrap().state =
+            EncryptedState::WaitingAuthRequest(AuthRequest::new(&method));
+        session.common.auth_method = Some(method);
+        (session, sender, replies)
+    }
+
+    fn gssapi_packet(msg_type: u8) -> Vec<u8> {
+        let mut packet = vec![msg_type];
+        if msg_type == msg::USERAUTH_GSSAPI_ERROR {
+            0u32.encode(&mut packet).unwrap();
+            0u32.encode(&mut packet).unwrap();
+            "".encode(&mut packet).unwrap();
+            "".encode(&mut packet).unwrap();
+        } else {
+            b"token".as_slice().encode(&mut packet).unwrap();
+        }
+        packet
+    }
+
+    async fn gssapi_recv(session: &mut Session, msg_type: u8) -> Result<(), crate::Error> {
+        session
+            .process_packet(&mut TestHandler, &gssapi_packet(msg_type))
+            .await
+    }
+
+    #[tokio::test]
+    async fn gssapi_replies_follow_the_exchange() {
+        let (mut session, _sender, mut replies) = gssapi_session();
+        let token = || Msg::AuthGssapiToken { token: vec![1] };
+
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+            .await
+            .unwrap();
+        session.handle_msg(token()).unwrap();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_TOKEN)
+            .await
+            .unwrap();
+        session.handle_msg(token()).unwrap();
+        // RFC 4462 Section 3.8 allows an error token after an error
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_ERROR)
+            .await
+            .unwrap();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_ERRTOK)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiResponse { .. })
+        ));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiToken { .. })
+        ));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiError { .. })
+        ));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unsolicited_gssapi_replies_are_rejected() {
+        const REPLIES: [u8; 4] = [
+            msg::USERAUTH_GSSAPI_RESPONSE,
+            msg::USERAUTH_GSSAPI_TOKEN,
+            msg::USERAUTH_GSSAPI_ERROR,
+            msg::USERAUTH_GSSAPI_ERRTOK,
+        ];
+        // Only the response is owed before it arrives
+        for msg_type in &REPLIES[1..] {
+            let (mut session, _sender, mut replies) = gssapi_session();
+            assert!(matches!(
+                gssapi_recv(&mut session, *msg_type).await,
+                Err(crate::Error::Inconsistent)
+            ));
+            assert!(replies.try_recv().is_err());
+        }
+        // Nothing is owed until the client sends a token
+        for msg_type in REPLIES {
+            let (mut session, _sender, mut replies) = gssapi_session();
+            gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+                .await
+                .unwrap();
+            assert!(matches!(
+                gssapi_recv(&mut session, msg_type).await,
+                Err(crate::Error::Inconsistent)
+            ));
+            assert!(replies.try_recv().is_ok());
+            assert!(replies.try_recv().is_err());
+        }
+        // The server owes one token per client token
+        let (mut session, _sender, _replies) = gssapi_session();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+            .await
+            .unwrap();
+        session
+            .handle_msg(Msg::AuthGssapiToken { token: vec![1] })
+            .unwrap();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_TOKEN)
+            .await
+            .unwrap();
+        assert!(matches!(
+            gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_TOKEN).await,
+            Err(crate::Error::Inconsistent)
+        ));
+    }
+
+    struct FailingGssapi;
+
+    impl auth::GssapiAuthenticator for FailingGssapi {
+        type Error = crate::SendError;
+
+        async fn gssapi_step(
+            &mut self,
+            _: Option<Vec<u8>>,
+            _: Option<Vec<u8>>,
+            _: Vec<u8>,
+        ) -> Result<auth::GssapiStep, Self::Error> {
+            Err(crate::SendError {})
+        }
+    }
+
+    /// The authenticator fails on the mechanism that the server selected.
+    /// GSSAPI replies sent after that must end the session
+    #[tokio::test]
+    async fn gssapi_replies_after_authenticator_error_are_rejected() {
+        let (mut session, sender, replies) = gssapi_session();
+        let (handle_sender, mut handle_msgs) = channel(8);
+        drop(sender);
+        let mut handle = Handle::<TestHandler> {
+            sender: handle_sender,
+            receiver: replies,
+            join: russh_util::runtime::spawn(async { Ok(()) }),
+            channel_buffer_size: 8,
+            agent_session_binding: None,
+        };
+
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+            .await
+            .unwrap();
+        assert!(matches!(
+            handle
+                .authenticate_gssapi_with_mic("user", vec![], &mut FailingGssapi)
+                .await,
+            Err(crate::SendError {})
+        ));
+        assert!(matches!(
+            handle_msgs.recv().await,
+            Some(Msg::Authenticate { .. })
+        ));
+        let abandon = handle_msgs.recv().await.unwrap();
+        assert!(matches!(abandon, Msg::AuthGssapiFailed));
+        session.handle_msg(abandon).unwrap();
+
+        for msg_type in [msg::USERAUTH_GSSAPI_ERRTOK, msg::USERAUTH_GSSAPI_TOKEN] {
+            assert!(matches!(
+                gssapi_recv(&mut session, msg_type).await,
+                Err(crate::Error::Inconsistent)
+            ));
+        }
+        assert!(handle.receiver.try_recv().is_err());
     }
 
     #[tokio::test]
