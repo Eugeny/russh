@@ -83,7 +83,8 @@ pub struct Config {
     pub window_size: u32,
     /// The maximal size of a single packet.
     pub maximum_packet_size: u32,
-    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
+    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream).
+    /// Consecutive data counts as a single message. It is bounded by `window_size`
     pub channel_buffer_size: usize,
     /// Internal event buffer size
     pub event_buffer_size: usize,
@@ -1128,8 +1129,10 @@ where
     // Reading SSH id and allocating a session.
     let mut stream = SshRead::new(stream);
     let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
     let handle = server::session::Handle {
+        reads,
         priority_sender,
         sender,
         channel_buffer_size: config.channel_buffer_size,
@@ -1144,6 +1147,8 @@ where
         sender: handle.clone(),
         pending_reads: Vec::new(),
         pending_len: 0,
+        pending_limit: 0,
+        reads_receiver,
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),
         kex: SessionKexState::Idle,
@@ -1246,9 +1251,16 @@ async fn reply<H: Handler + Send>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                // Only the payload of channel data counts against the receive
+                // windows that the peer was granted
+                let header = match msg_type {
+                    msg::CHANNEL_DATA => 9,
+                    msg::CHANNEL_EXTENDED_DATA => 13,
+                    _ => 0,
+                };
+                let len = pkt.buffer.len().saturating_sub(header);
+                session.pending_len = session.pending_len.saturating_add(len as u32);
+                if u64::from(session.pending_len) > session.pending_limit {
                     return Err(crate::Error::Pending.into());
                 }
             }

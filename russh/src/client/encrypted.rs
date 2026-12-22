@@ -27,7 +27,7 @@ use crate::client::{ChannelOpenHandle, Handler, Msg, Prompt, Reply, Session};
 use crate::helpers::{AlgorithmExt, NameList, sign_with_hash_alg};
 use crate::keys::key::parse_public_key;
 use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
-use crate::session::{Encrypted, EncryptedState, GlobalRequestResponse};
+use crate::session::{DataReceived, Encrypted, EncryptedState, GlobalRequestResponse};
 use crate::{
     Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelParams, CryptoVec, Error, MethodSet,
     Sig, auth, map_err, msg,
@@ -628,13 +628,20 @@ impl Session {
                     return Ok(());
                 }
                 let target = self.common.config.window_size;
-                #[allow(clippy::collapsible_if)]
+                let read = self
+                    .channels
+                    .get(&channel_num)
+                    .is_some_and(|chan| !chan.is_closed());
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, &data, target)? {
-                        let next_window =
-                            client.adjust_window(channel_num, self.target_window_size);
-                        if next_window > 0 {
-                            self.target_window_size = next_window
+                    match enc.data_received(channel_num, &data, target, read)? {
+                        DataReceived::Dropped => return Ok(()),
+                        DataReceived::Accepted => {}
+                        DataReceived::WindowAdjusted => {
+                            let next_window =
+                                client.adjust_window(channel_num, self.target_window_size);
+                            if next_window > 0 {
+                                self.target_window_size = next_window
+                            }
                         }
                     }
                 }
@@ -656,13 +663,20 @@ impl Session {
                     return Ok(());
                 }
                 let target = self.common.config.window_size;
-                #[allow(clippy::collapsible_if)]
+                let read = self
+                    .channels
+                    .get(&channel_num)
+                    .is_some_and(|chan| !chan.is_closed());
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, &data, target)? {
-                        let next_window =
-                            client.adjust_window(channel_num, self.target_window_size);
-                        if next_window > 0 {
-                            self.target_window_size = next_window
+                    match enc.data_received(channel_num, &data, target, read)? {
+                        DataReceived::Dropped => return Ok(()),
+                        DataReceived::Accepted => {}
+                        DataReceived::WindowAdjusted => {
+                            let next_window =
+                                client.adjust_window(channel_num, self.target_window_size);
+                            if next_window > 0 {
+                                self.target_window_size = next_window
+                            }
                         }
                     }
                 }
@@ -889,6 +903,7 @@ impl Session {
                     sender_channel: id,
                     recipient_window_size: msg.recipient_window_size,
                     sender_window_size: self.common.config.window_size,
+                    unread: 0,
                     recipient_maximum_packet_size: msg.recipient_maximum_packet_size,
                     sender_maximum_packet_size: self.common.config.maximum_packet_size,
                     confirmed: true,
@@ -904,6 +919,7 @@ impl Session {
                     channel_params.recipient_maximum_packet_size,
                     channel_params.recipient_window_size,
                     self.common.config.channel_buffer_size,
+                    self.reads_sender.clone(),
                 );
 
                 let pending = crate::PendingChannelOpen {

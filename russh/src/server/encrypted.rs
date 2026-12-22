@@ -808,6 +808,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rekey_pending_cap_admits_every_receive_window_being_filled() {
+        let mut session = test_authenticated_session();
+        let mut handler = ChannelCallbackProbe::default();
+        let window = session.common.config.window_size;
+        let enc = session.common.encrypted.as_mut().unwrap();
+        let channels: Vec<_> = (0..4)
+            .map(|_| {
+                let id = enc.new_channel(window, 32768);
+                enc.channels.get_mut(&id).unwrap().confirmed = true;
+                id
+            })
+            .collect();
+        let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        Arc::get_mut(&mut session.common.config)
+            .unwrap()
+            .keys
+            .push(key);
+        session.begin_rekey().unwrap();
+
+        let data_packet = |id: ChannelId, len: usize| {
+            let mut buffer = vec![msg::CHANNEL_DATA];
+            id.encode(&mut buffer).unwrap();
+            encode_string(&mut buffer, &vec![0; len]);
+            IncomingSshPacket {
+                buffer,
+                seqn: Wrapping(1),
+            }
+        };
+
+        // The peer has not seen our KEXINIT and spends all four windows
+        for &id in &channels {
+            for _ in 0..window / 1024 {
+                super::super::reply(&mut session, &mut handler, &mut data_packet(id, 1024))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // More than twice the granted windows is refused
+        let mut flood = data_packet(channels[0], 4 * window as usize + 1);
+        assert!(matches!(
+            super::super::reply(&mut session, &mut handler, &mut flood).await,
+            Err(Error::Pending)
+        ));
+    }
+
     fn test_authenticated_session() -> Session {
         let mut session = test_auth_session();
         if let Some(enc) = session.common.encrypted.as_mut() {
@@ -826,7 +873,7 @@ mod tests {
                 session.common.config.window_size,
                 session.common.config.maximum_packet_size,
             );
-        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, _receiver) = crate::channels::queue(1);
         session
             .channels
             .insert(channel, crate::channels::ChannelRef::new(sender));
@@ -901,8 +948,10 @@ mod tests {
         };
         let config = Arc::new(config);
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let handle = Handle {
+            reads,
             priority_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
@@ -931,6 +980,8 @@ mod tests {
             sender: handle,
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_limit: 0,
+            reads_receiver,
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -1572,13 +1623,20 @@ impl Session {
                 let data = map_err!(Bytes::decode(r))?;
                 map_err!(ensure_end(r))?;
                 let target = self.target_window_size;
+                let read = self
+                    .channels
+                    .get(&channel_num)
+                    .is_some_and(|chan| !chan.is_closed());
 
-                #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, &data, target)? {
-                        let window = handler.adjust_window(channel_num, self.target_window_size);
-                        if window > 0 {
-                            self.target_window_size = window
+                    match enc.data_received(channel_num, &data, target, read)? {
+                        DataReceived::Dropped => return Ok(()),
+                        DataReceived::Accepted => {}
+                        DataReceived::WindowAdjusted => {
+                            let window = handler.adjust_window(channel_num, self.target_window_size);
+                            if window > 0 {
+                                self.target_window_size = window
+                            }
                         }
                     }
                 }
@@ -2134,6 +2192,7 @@ impl Session {
 
             recipient_window_size: msg.recipient_window_size,
             sender_window_size: self.common.config.window_size,
+            unread: 0,
             recipient_maximum_packet_size: msg.recipient_maximum_packet_size,
             sender_maximum_packet_size: self.common.config.maximum_packet_size,
             confirmed: true,
@@ -2149,6 +2208,7 @@ impl Session {
             channel_params.recipient_maximum_packet_size,
             channel_params.recipient_window_size,
             self.common.config.channel_buffer_size,
+            self.sender.reads.clone(),
         );
 
         let pending = PendingChannelOpen {

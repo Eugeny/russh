@@ -502,6 +502,9 @@ pub(crate) struct ChannelParams {
     sender_channel: ChannelId,
     recipient_window_size: u32,
     sender_window_size: u32,
+    /// Received data queued to the [`Channel`] and not read yet. Its window is
+    /// returned to the peer once it is read
+    unread: u32,
     recipient_maximum_packet_size: u32,
     sender_maximum_packet_size: u32,
     /// Has the other side confirmed the channel?

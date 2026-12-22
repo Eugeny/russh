@@ -1,8 +1,9 @@
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tokio::sync::{Mutex, Notify};
 
 use crate::{ChannelId, ChannelOpenFailure, Error, Pty, Sig};
@@ -11,6 +12,9 @@ pub mod io;
 
 mod channel_ref;
 pub use channel_ref::ChannelRef;
+
+mod queue;
+pub(crate) use queue::{QueueReceiver, queue};
 
 mod channel_stream;
 pub use channel_stream::ChannelStream;
@@ -144,7 +148,27 @@ impl WindowSizeRef {
 ///
 /// Allows you to read from a channel without borrowing the session
 pub struct ChannelReadHalf {
-    pub(crate) receiver: Receiver<ChannelMsg>,
+    pub(crate) receiver: QueueReceiver,
+    pub(crate) id: ChannelId,
+    pub(crate) reads: UnboundedSender<ReadEvent>,
+    /// Bytes read and not reported to the session yet
+    pub(crate) unreported: u32,
+}
+
+/// Reads are reported to the session in batches of this size, or sooner when
+/// the queue runs empty. Reading must not wake the session for every packet
+const READ_REPORT_BATCH: u32 = 128 * 1024;
+
+/// `Some(bytes)` of channel data were taken out of a [`ChannelReadHalf`].
+/// `None` means that the read half is gone. The session returns receive window
+/// to the peer as data is read. A channel that nobody reads stalls its peer
+/// and no other channel
+pub(crate) type ReadEvent = (ChannelId, Option<u32>);
+
+impl Drop for ChannelReadHalf {
+    fn drop(&mut self) {
+        let _ = self.reads.send((self.id, None));
+    }
 }
 
 impl std::fmt::Debug for ChannelReadHalf {
@@ -156,7 +180,21 @@ impl std::fmt::Debug for ChannelReadHalf {
 impl ChannelReadHalf {
     /// Awaits an incoming [`ChannelMsg`], this method returns [`None`] if the channel has been closed.
     pub async fn wait(&mut self) -> Option<ChannelMsg> {
-        self.receiver.recv().await
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<ChannelMsg>> {
+        let msg = ready!(self.receiver.poll_recv(cx));
+        if let Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) = &msg {
+            self.unreported = self.unreported.saturating_add(data.len() as u32);
+        }
+        if self.unreported > 0
+            && (self.unreported >= READ_REPORT_BATCH || self.receiver.is_empty())
+        {
+            let _ = self.reads.send((self.id, Some(self.unreported)));
+            self.unreported = 0;
+        }
+        Poll::Ready(msg)
     }
 
     /// Make a reader for the [`Channel`] to receive [`ChannelMsg::Data`]
@@ -467,10 +505,16 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
         max_packet_size: u32,
         window_size: u32,
         channel_buffer_size: usize,
+        reads: UnboundedSender<ReadEvent>,
     ) -> (Self, ChannelRef) {
-        let (tx, rx) = tokio::sync::mpsc::channel(channel_buffer_size);
+        let (tx, rx) = queue(channel_buffer_size);
         let window_size = WindowSizeRef::new(window_size);
-        let read_half = ChannelReadHalf { receiver: rx };
+        let read_half = ChannelReadHalf {
+            receiver: rx,
+            id,
+            reads,
+            unreported: 0,
+        };
         let write_half = ChannelWriteHalf {
             id,
             sender,
@@ -831,7 +875,14 @@ mod tests {
     async fn channel_data_bytes_forwards_to_write_half() {
         let (sender, mut receiver) = mpsc::channel(8);
         let (channel, _reference) =
-            Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 1024, 8);
+            Channel::<(ChannelId, ChannelMsg)>::new(
+                ChannelId(9),
+                sender,
+                1024,
+                1024,
+                8,
+                tokio::sync::mpsc::unbounded_channel().0,
+            );
 
         channel.data_bytes(Bytes::from_static(b"channel")).await.unwrap();
 

@@ -95,6 +95,10 @@ pub struct Session {
     target_window_size: u32,
     pending_reads: Vec<Vec<u8>>,
     pending_len: u32,
+    /// Bound on `pending_len` for the current rekey. See `begin_rekey`
+    pending_limit: u64,
+    reads_sender: UnboundedSender<crate::channels::ReadEvent>,
+    reads_receiver: UnboundedReceiver<crate::channels::ReadEvent>,
     priority_sender: UnboundedSender<Msg>,
     priority_receiver: UnboundedReceiver<Msg>,
     inbound_channel_sender: Sender<Msg>,
@@ -319,6 +323,7 @@ pub struct Handle<H: Handler> {
     receiver: UnboundedReceiver<Reply>,
     join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
     channel_buffer_size: usize,
+    reads: UnboundedSender<crate::channels::ReadEvent>,
     agent_session_binding: Option<crate::keys::agent::AgentSessionBinding>,
 }
 
@@ -766,7 +771,7 @@ impl<H: Handler> Handle<H> {
     /// Wait for confirmation that a channel is open
     async fn wait_channel_confirmation(
         &self,
-        mut receiver: Receiver<ChannelMsg>,
+        mut receiver: crate::channels::QueueReceiver,
         window_size_ref: WindowSizeRef,
     ) -> Result<Channel<Msg>, crate::Error> {
         loop {
@@ -785,7 +790,12 @@ impl<H: Handler> Handle<H> {
                             max_packet_size,
                             window_size: window_size_ref,
                         },
-                        read_half: ChannelReadHalf { receiver },
+                        read_half: ChannelReadHalf {
+                            receiver,
+                            id,
+                            reads: self.reads.clone(),
+                            unreported: 0,
+                        },
                     });
                 }
                 Some(ChannelMsg::OpenFailure(reason)) => {
@@ -868,7 +878,7 @@ impl<H: Handler> Handle<H> {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -886,7 +896,7 @@ impl<H: Handler> Handle<H> {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -917,7 +927,7 @@ impl<H: Handler> Handle<H> {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -939,7 +949,7 @@ impl<H: Handler> Handle<H> {
         &self,
         socket_path: S,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -1283,6 +1293,7 @@ where
         session_sender,
     );
     session.begin_rekey()?;
+    let reads = session.reads_sender.clone();
     let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
     let join = russh_util::runtime::spawn(session.run(stream, handler, Some(kex_done_signal)));
 
@@ -1302,6 +1313,7 @@ where
         receiver: handle_receiver,
         join,
         channel_buffer_size,
+        reads,
         agent_session_binding,
     })
 }
@@ -1345,7 +1357,11 @@ impl Session {
     ) -> Self {
         let (priority_sender, priority_receiver) = unbounded_channel();
         let (inbound_channel_sender, inbound_channel_receiver) = channel(10);
+        let (reads_sender, reads_receiver) = unbounded_channel();
         Self {
+            reads_sender,
+            reads_receiver,
+            pending_limit: 0,
             common,
             receiver,
             sender,
@@ -1519,6 +1535,17 @@ impl Session {
                 () = &mut inactivity_timer => {
                     debug!("timeout");
                     return Err(crate::Error::InactivityTimeout.into());
+                }
+                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+                    let target = self.common.config.window_size;
+                    if let Some(ref mut enc) = self.common.encrypted
+                        && enc.data_read(channel, bytes, target)?
+                    {
+                        let window = handler.adjust_window(channel, self.target_window_size);
+                        if window > 0 {
+                            self.target_window_size = window
+                        }
+                    }
                 }
                 msg = self.receiver.recv(), if can_receive_outbound => {
                     self.drain_priority_msgs()?;
@@ -1899,6 +1926,14 @@ impl Session {
     fn begin_rekey(&mut self) -> Result<(), crate::Error> {
         debug!("beginning re-key");
         self.pending_len = 0;
+        // The peer may fill every receive window that it holds before it
+        // sees our KEXINIT
+        let windows = self
+            .common
+            .encrypted
+            .as_ref()
+            .map_or(0, |enc| enc.receive_window_total());
+        self.pending_limit = 2 * u64::from(self.common.config.window_size).max(windows);
         let mut kex = ClientKex::new(
             self.common.config.clone(),
             &self.common.config.client_id,
@@ -2027,9 +2062,16 @@ async fn reply<H: Handler>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                // Only the payload of channel data counts against the receive
+                // windows that the peer was granted
+                let header = match msg_type {
+                    msg::CHANNEL_DATA => 9,
+                    msg::CHANNEL_EXTENDED_DATA => 13,
+                    _ => 0,
+                };
+                let len = pkt.buffer.len().saturating_sub(header);
+                session.pending_len = session.pending_len.saturating_add(len as u32);
+                if u64::from(session.pending_len) > session.pending_limit {
                     return Err(crate::Error::Pending.into());
                 }
             }
@@ -2796,7 +2838,8 @@ pub struct Config {
     pub window_size: u32,
     /// The maximal size of a single packet.
     pub maximum_packet_size: u32,
-    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
+    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream).
+    /// Consecutive data counts as a single message. It is bounded by `window_size`
     pub channel_buffer_size: usize,
     /// Lists of preferred algorithms.
     pub preferred: negotiation::Preferred,
