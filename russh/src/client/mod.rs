@@ -2979,6 +2979,9 @@ pub trait Handler: Sized + Send {
 
     /// Called when the server opens a channel for a new remote port forwarding connection.
     ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
+    ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
     /// Dropping `reply` automatically rejects.
@@ -2994,13 +2997,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a channel for a new remote UDS forwarding connection.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3013,13 +3016,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens an agent forwarding channel.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3031,10 +3034,7 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server attempts to open a channel of unknown type. It may return `true`,
@@ -3069,6 +3069,9 @@ pub trait Handler: Sized + Send {
 
     /// Called when the server opens a session channel.
     ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
+    ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
     /// Dropping `reply` automatically rejects.
@@ -3079,13 +3082,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a direct tcp/ip channel (non-standard).
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3102,13 +3105,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a direct-streamlocal channel (non-standard).
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3121,13 +3124,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens an X11 channel.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -3141,10 +3144,7 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server sends us data. The `extended_code`

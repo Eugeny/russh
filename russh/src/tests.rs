@@ -263,6 +263,16 @@ mod channels {
                 Ok(true)
             }
 
+            async fn server_channel_open_session(
+                &mut self,
+                _channel: Channel<client::Msg>,
+                reply: client::ChannelOpenHandle,
+                _session: &mut client::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
             async fn data(
                 &mut self,
                 channel: ChannelId,
