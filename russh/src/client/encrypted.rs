@@ -475,6 +475,9 @@ impl Session {
         }
         let n_extensions = u32::decode(r)? as usize;
         debug!("Received EXT_INFO, {n_extensions:?} extensions");
+        // RFC 8308 §2.4: a second EXT_INFO supersedes the first, even if
+        // the new message omits server-sig-algs.
+        self.server_sig_algs = None;
         for _ in 0..n_extensions {
             let name = String::decode(r)?;
             if name == "server-sig-algs" {

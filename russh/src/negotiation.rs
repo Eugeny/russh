@@ -58,6 +58,8 @@ pub struct Names {
     pub guessed_ignored: bool,
     /// Whether `key` was negotiated as a certificate algorithm or not
     pub(crate) host_key_is_certificate: bool,
+    /// The client can request and receive OpenSSH's userauth EXT_INFO update.
+    pub(crate) send_ext_info_in_auth: bool,
     // Prevent accidentally contructing [Names] without a [KeyCause]
     // as strict kext algo is not sent during a rekey and hence the state
     // of [strict_kex] cannot be known without a [KexCause].
@@ -492,6 +494,13 @@ pub(crate) trait Select {
             client_compression,
             server_compression,
             host_key_is_certificate,
+            // RFC 8308 §2.1: each marker indicates willingness to receive EXT_INFO.
+            send_ext_info_in_auth: !Self::is_server()
+                && !cause.is_rekey()
+                && pref.kex.contains(&kex::EXTENSION_SUPPORT_AS_CLIENT)
+                && kex_list
+                    .iter()
+                    .any(|k| k == kex::EXTENSION_SUPPORT_AS_SERVER.as_ref()),
             // Ignore the next packet if (1) it follows and (2) it's not the correct guess.
             ignore_guessed: follows && !(kex_both_first && key_both_first),
             guessed_ignored: false,
