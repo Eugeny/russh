@@ -83,10 +83,8 @@ impl Session {
     ) -> Result<Self> {
         let key_pair = load_secret_key(key_path, None)?;
 
-        let config = Config {
-            nodelay: true,
-            ..Default::default()
-        };
+        let mut config = Config::default();
+        config.nodelay = true;
 
         // load ssh certificate
         let mut openssh_cert = None;

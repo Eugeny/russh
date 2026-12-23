@@ -168,38 +168,40 @@ impl Config {
             .unwrap_or(&self.host_name)
     }
 
-    // Look for any of the ssh_config(5) percent-style tokens and expand them
-    // based on current data in the struct, returning a new String. This function
-    // can be employed late/lazy eg just before establishing a stream using ProxyCommand
-    // but also can be used to modify Hostname as config parse time
-    fn expand_tokens(&self, original: &str) -> String {
-        let mut string = original.to_string();
-        string = string.replace("%u", &self.user());
-        string = string.replace("%h", self.host()); // remote hostname (from context "host")
-        string = string.replace("%H", self.host()); // remote hostname (from context "host")
-        string = string.replace("%p", &format!("{}", self.port())); // original typed hostname (from context "host")
-        string = string.replace("%%", "%");
-        string
-    }
-
+    /// Expands ssh_config(5) percent tokens. The output is not scanned again:
+    /// a user or hostname that contains `%h` stays literal. Unknown tokens are
+    /// kept as written
+    ///
     /// Hostname and user can come from untrusted input such as a URL. They must
     /// not add arguments or become options
-    fn proxy_command_argv(&self, proxy_command: &str) -> Result<Vec<String>, Error> {
-        let uses_host = proxy_command.contains("%h") || proxy_command.contains("%H");
-        if (uses_host && !is_safe_token_value(self.host()))
-            || (proxy_command.contains("%u") && !is_safe_token_value(&self.user()))
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "hostname or user contains characters not allowed in ProxyCommand",
-            )
-            .into());
+    fn expand_tokens(&self, original: &str) -> Result<String, Error> {
+        let mut expanded = String::with_capacity(original.len());
+        let mut chars = original.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                expanded.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('u') => expanded.push_str(safe_token_value(&self.user())?),
+                Some('h' | 'H') => expanded.push_str(safe_token_value(self.host())?),
+                Some('p') => expanded.push_str(&self.port().to_string()),
+                Some('%') | None => expanded.push('%'),
+                Some(other) => {
+                    expanded.push('%');
+                    expanded.push(other);
+                }
+            }
         }
+        Ok(expanded)
+    }
+
+    fn proxy_command_argv(&self, proxy_command: &str) -> Result<Vec<String>, Error> {
         // Splitting first keeps an expanded value within one argument
-        Ok(proxy_command
+        proxy_command
             .split(' ')
             .map(|arg| self.expand_tokens(arg))
-            .collect())
+            .collect()
     }
 
     pub async fn stream(&self) -> Result<Stream, Error> {
@@ -369,11 +371,19 @@ pub enum AddKeysToAgent {
 
 /// Same rule as OpenSSH's `valid_hostname()`, see CVE-2023-51385. The proxy
 /// program can pass the value to a shell or parse it as an option
-fn is_safe_token_value(value: &str) -> bool {
-    !value.starts_with('-')
-        && !value
+fn safe_token_value(value: &str) -> Result<&str, Error> {
+    if value.starts_with('-')
+        || value
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || "'`\"$\\;&<>|(){}".contains(c))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hostname or user contains characters not allowed in ProxyCommand",
+        )
+        .into());
+    }
+    Ok(value)
 }
 
 fn check_host_against_glob_pattern(candidate: &str, glob_pattern: &str) -> bool {
@@ -590,6 +600,27 @@ Host *
         assert!(config.proxy_command_argv("ssh -l %u -W %h:%p b").is_err());
         // The user is not validated when the template has no %u
         assert!(config.proxy_command_argv("nc %h %p").is_ok());
+    }
+
+    #[test]
+    fn proxy_command_tokens_expand_once() {
+        let mut config = Config::default("-oProxyCommand=y;id");
+        config.user = Some("%h".into());
+        let argv = config.proxy_command_argv("jump --as %u").expect("argv");
+        assert_eq!(argv, ["jump", "--as", "%h"]);
+
+        let mut config = Config::default("a.test_host");
+        config.user = Some("%%p%u".into());
+        let argv = config.proxy_command_argv("jump %u@%h").expect("argv");
+        assert_eq!(argv, ["jump", "%%p%u@a.test_host"]);
+
+        // `%%` is a literal percent sign and does not start a token
+        let mut config = Config::default("a.test_host");
+        config.user = Some("-oProxyCommand=y".into());
+        let argv = config
+            .proxy_command_argv("nc %%h %%%h %%u %p%% %x %")
+            .expect("argv");
+        assert_eq!(argv, ["nc", "%h", "%a.test_host", "%u", "22%", "%x", "%"]);
     }
 
     #[test]

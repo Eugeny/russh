@@ -183,6 +183,14 @@ impl<C> CommonSession<C> {
         Ok(true)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn is_session_channel(&self, channel: ChannelId) -> bool {
+        self.encrypted
+            .as_ref()
+            .and_then(|enc| enc.channels.get(&channel))
+            .is_some_and(|channel| channel.session)
+    }
+
     /// `CHANNEL_OPEN_CONFIRMATION` and `CHANNEL_OPEN_FAILURE` are only valid
     /// as the reply to a local open that is still waiting for one. Channels
     /// opened by the peer are inserted already confirmed, so they never match.
@@ -309,6 +317,18 @@ impl<C> CommonSession<C> {
     }
 }
 
+/// A read-paced receive window is refilled once this fraction of it is free
+const READ_REFILL_STEP: u32 = 16;
+
+/// The outcome of [`Encrypted::data_received`] for incoming channel data
+pub(crate) enum DataReceived {
+    /// The peer had no window for the data. It must not be passed on
+    Dropped,
+    Accepted,
+    /// The data was accepted and the window was refilled
+    WindowAdjusted,
+}
+
 impl Encrypted {
     pub fn byte(&mut self, channel: ChannelId, msg: u8) -> Result<(), crate::Error> {
         if let Some(channel) = self.channels.get(&channel) {
@@ -376,6 +396,86 @@ impl Encrypted {
                     (target - channel.sender_window_size).encode(&mut self.write)?;
                 });
                 channel.sender_window_size = target;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The sum of the receive windows of all channels
+    pub(crate) fn receive_window_total(&self) -> u64 {
+        self.channels
+            .values()
+            .map(|c| u64::from(c.sender_window_size))
+            .sum()
+    }
+
+    /// Receive window accounting for incoming channel data. `read` means that
+    /// somebody reads the [`crate::Channel`]. The window is then refilled as
+    /// they read and not as data arrives
+    pub(crate) fn data_received(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        target: u32,
+        read: bool,
+    ) -> Result<DataReceived, crate::Error> {
+        if !read {
+            return Ok(if self.adjust_window_size(channel, data, target)? {
+                DataReceived::WindowAdjusted
+            } else {
+                DataReceived::Accepted
+            });
+        }
+        if !self.data_queued(channel, data.len()) {
+            debug!(
+                "channel {channel:?}: dropping {} bytes of data beyond the receive window",
+                data.len()
+            );
+            return Ok(DataReceived::Dropped);
+        }
+        Ok(DataReceived::Accepted)
+    }
+
+    /// Receive window accounting for data queued to a [`crate::Channel`]
+    /// that is being read. [`Self::data_read`] returns the window.
+    /// `false` means that the peer had no window for the data and it must be
+    /// dropped. Only the window bounds how much data gets queued.
+    /// https://tools.ietf.org/html/rfc4254#section-5.2
+    #[must_use]
+    fn data_queued(&mut self, channel: ChannelId, len: usize) -> bool {
+        let Some(channel) = self.channels.get_mut(&channel) else {
+            return false;
+        };
+        if len as u64 > u64::from(channel.sender_window_size) {
+            return false;
+        }
+        channel.sender_window_size -= len as u32;
+        channel.unread = channel.unread.saturating_add(len as u32);
+        true
+    }
+
+    /// `Some(bytes)` of queued channel data were read. `None` means that nobody
+    /// reads the channel any more. Refills the window up to `target - unread`.
+    /// Queued data counts against the target. Waiting for half of the target
+    /// like [`Self::adjust_window_size`] would leave the peer with no window
+    /// while the reader catches up. The refill steps are smaller
+    pub(crate) fn data_read(
+        &mut self,
+        channel: ChannelId,
+        bytes: Option<u32>,
+        target: u32,
+    ) -> Result<bool, crate::Error> {
+        if let Some(channel) = self.channels.get_mut(&channel) {
+            channel.unread = bytes.map_or(0, |bytes| channel.unread.saturating_sub(bytes));
+            let held = channel.sender_window_size.saturating_add(channel.unread);
+            if target.saturating_sub(held) > (target / READ_REFILL_STEP).max(1) {
+                push_packet!(self.write, {
+                    self.write.push(msg::CHANNEL_WINDOW_ADJUST);
+                    channel.recipient_channel.encode(&mut self.write)?;
+                    (target - held).encode(&mut self.write)?;
+                });
+                channel.sender_window_size += target - held;
                 return Ok(true);
             }
         }
@@ -802,6 +902,11 @@ impl Encrypted {
         Some(limits.rekey_time_limit.saturating_sub(elapsed))
     }
 
+    /// A locally closed channel still occupies a slot until the peer replies.
+    pub(crate) fn channel_count(&self) -> usize {
+        self.channels.len() + self.closing_channels.len()
+    }
+
     pub fn new_channel_id(&mut self) -> ChannelId {
         loop {
             self.last_channel_id += Wrapping(1);
@@ -820,11 +925,13 @@ impl Encrypted {
                 recipient_channel: 0,
                 sender_channel: id,
                 sender_window_size: window_size,
+                unread: 0,
                 recipient_window_size: 0,
                 sender_maximum_packet_size: maxpacket,
                 recipient_maximum_packet_size: 0,
                 confirmed: false,
                 wants_reply: false,
+                session: false,
                 pending_data: std::collections::VecDeque::new(),
                 pending_eof: false,
                 pending_close: false,
@@ -950,10 +1057,12 @@ mod tests {
             sender_channel,
             recipient_window_size: 1024,
             sender_window_size: 1024,
+            unread: 0,
             recipient_maximum_packet_size: 1024,
             sender_maximum_packet_size: 1024,
             confirmed: true,
             wants_reply: false,
+            session: false,
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
@@ -1004,14 +1113,57 @@ mod tests {
             sender_channel,
             recipient_window_size: window_size,
             sender_window_size: 1024,
+            unread: 0,
             recipient_maximum_packet_size: 1024,
             sender_maximum_packet_size: 1024,
             confirmed: true,
             wants_reply: false,
+            session: false,
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
         }
+    }
+
+    // read-paced receive window
+
+    #[test]
+    fn receive_window_returns_as_queued_data_is_read() {
+        let id = ChannelId(10);
+        let mut enc = test_encrypted();
+        enc.channels.insert(id, test_ready_channel(id, 42));
+        let window = |enc: &Encrypted| {
+            let channel = &enc.channels[&id];
+            (channel.sender_window_size, channel.unread)
+        };
+
+        // Queued data takes the window and gives nothing back
+        assert!(enc.data_queued(id, 1024));
+        assert_eq!(window(&enc), (0, 1024));
+        assert!(enc.write.is_empty());
+
+        // The peer has no window left for more
+        assert!(!enc.data_queued(id, 1));
+        assert_eq!(window(&enc), (0, 1024));
+
+        // Too little has been read to be worth an adjust
+        assert!(!enc.data_read(id, Some(64), 1024).unwrap());
+        assert_eq!(window(&enc), (0, 960));
+        assert!(enc.data_read(id, Some(1), 1024).unwrap());
+        assert_eq!(window(&enc), (65, 959));
+        assert_eq!(packet_types(&enc.write), vec![msg::CHANNEL_WINDOW_ADJUST]);
+
+        // A stale or duplicate report can not grant more than the target
+        assert!(enc.data_read(id, Some(u32::MAX), 1024).unwrap());
+        assert_eq!(window(&enc), (1024, 0));
+
+        // The reader is gone: everything still queued counts as read
+        assert!(enc.data_queued(id, 513));
+        assert!(enc.data_read(id, None, 1024).unwrap());
+        assert_eq!(window(&enc), (1024, 0));
+
+        // Closed channels are ignored
+        assert!(!enc.data_read(ChannelId(11), Some(1), 1024).unwrap());
     }
 
     // flush_pending (single-channel path)

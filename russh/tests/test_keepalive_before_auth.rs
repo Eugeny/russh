@@ -111,9 +111,10 @@ async fn keepalive_timer_does_not_spin_before_authentication() {
     let _ = env_logger::try_init();
 
     let keepalive_interval = Duration::from_millis(50);
-    let (session, reads, server) = connect_unauthenticated(client::Config {
-        keepalive_interval: Some(keepalive_interval),
-        ..Default::default()
+    let (session, reads, server) = connect_unauthenticated({
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(keepalive_interval);
+        config
     })
     .await;
 
@@ -141,10 +142,11 @@ async fn keepalive_timer_does_not_spin_before_authentication() {
 async fn inactivity_timeout_applies_before_authentication() {
     let _ = env_logger::try_init();
 
-    let (session, _, server) = connect_unauthenticated(client::Config {
-        keepalive_interval: Some(Duration::from_millis(50)),
-        inactivity_timeout: Some(Duration::from_millis(300)),
-        ..Default::default()
+    let (session, _, server) = connect_unauthenticated({
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_millis(50));
+        config.inactivity_timeout = Some(Duration::from_millis(300));
+        config
     })
     .await;
 

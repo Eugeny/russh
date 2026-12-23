@@ -45,10 +45,11 @@ async fn server_handle_data_backpressures_when_client_stops_reading() -> Result<
         sleep(Duration::from_millis(10)).await;
     }
 
-    let config = Arc::new(client::Config {
-        window_size: WINDOW_SIZE as u32,
-        channel_buffer_size: 1,
-        ..Default::default()
+    let config = Arc::new({
+        let mut config = client::Config::default();
+        config.window_size = WINDOW_SIZE as u32;
+        config.channel_buffer_size = 1;
+        config
     });
     let key = Arc::new(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap());
     let mut session = russh::client::connect(config, addr, Client).await?;
@@ -116,10 +117,8 @@ async fn stream(addr: SocketAddr, data: &[u8], tx: watch::Sender<()>) -> Result<
 
     let mut writer = channel.make_writer();
 
-    // TCP listener will buffer one extra message
-    for _ in 0..=CHANNEL_BUFFER_SIZE {
-        assert!(writer.write(data).await.is_ok());
-    }
+    // The server reads nothing yet. It accepts one receive window and no more
+    assert!(writer.write(data).await.is_ok());
     let pending_write = async { writer.write(data).await.unwrap() };
     sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(pending_write.now_or_never(), None);
@@ -152,11 +151,13 @@ struct Server {
 
 impl Server {
     async fn run(addr: SocketAddr, rx: watch::Receiver<()>) {
-        let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
-            window_size: WINDOW_SIZE as u32,
-            channel_buffer_size: CHANNEL_BUFFER_SIZE,
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = server::Config::default();
+            config.keys =
+                vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
+            config.window_size = WINDOW_SIZE as u32;
+            config.channel_buffer_size = CHANNEL_BUFFER_SIZE;
+            config
         });
         let mut sh = Server { rx: Some(rx) };
 
@@ -222,10 +223,12 @@ struct HandleBackpressureServer {
 
 impl HandleBackpressureServer {
     async fn run(addr: SocketAddr, progress_tx: mpsc::UnboundedSender<usize>) {
-        let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
-            event_buffer_size: 1,
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = server::Config::default();
+            config.keys =
+                vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
+            config.event_buffer_size = 1;
+            config
         });
         let mut server = Self { progress_tx };
         server.run_on_address(config, addr).await.unwrap();

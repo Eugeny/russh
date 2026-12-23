@@ -15,15 +15,17 @@ async fn handshake_and_rekey(kex: &'static [kex::Name], k_len: usize) {
     let _ = env_logger::try_init();
 
     let client_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
-    let server_config = Arc::new(server::Config {
-        inactivity_timeout: None,
-        auth_rejection_time: std::time::Duration::from_secs(3),
-        keys: vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()],
-        preferred: Preferred {
+    let server_config = Arc::new({
+        let mut config = server::Config::default();
+        config.inactivity_timeout = None;
+        config.auth_rejection_time = std::time::Duration::from_secs(3);
+        config.keys =
+            vec![PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()];
+        config.preferred = Preferred {
             kex: Cow::Borrowed(kex),
             ..Preferred::default()
-        },
-        ..Default::default()
+        };
+        config
     });
 
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -35,12 +37,13 @@ async fn handshake_and_rekey(kex: &'static [kex::Name], k_len: usize) {
             .unwrap();
     });
 
-    let client_config = Arc::new(client::Config {
-        preferred: Preferred {
+    let client_config = Arc::new({
+        let mut config = client::Config::default();
+        config.preferred = Preferred {
             kex: Cow::Borrowed(kex),
             ..Preferred::default()
-        },
-        ..Default::default()
+        };
+        config
     });
     let secrets = Arc::new(Mutex::new(Vec::new()));
     let client = TestClient {

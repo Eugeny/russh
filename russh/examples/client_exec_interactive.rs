@@ -97,10 +97,8 @@ impl Session {
             openssh_cert = Some(load_openssh_certificate(openssh_cert_path.unwrap())?);
         }
 
-        let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(5)),
-            ..<_>::default()
-        };
+        let mut config = client::Config::default();
+        config.inactivity_timeout = Some(Duration::from_secs(5));
 
         let config = Arc::new(config);
         let sh = Client {};

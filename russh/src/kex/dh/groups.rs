@@ -260,6 +260,14 @@ pub const DH_GROUP18: DhGroup = DhGroup {
     generator: DhGroupUInt::new(&[2]),
 };
 
+/// NIST SP 800-56A rev. 3 section 5.6.1.1.1 requires a private exponent of at
+/// least twice the group's security strength. Appendix D rates groups 14 to 18
+/// at 112 to 200 bits.
+///
+/// OpenSSH's dh_gen_key uses at least 512 bits
+#[cfg(feature = "kex-dh")]
+const PRIVATE_KEY_BITS: u64 = 512;
+
 #[cfg(feature = "kex-dh")]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct DH {
@@ -282,11 +290,10 @@ impl DH {
         }
     }
 
-    pub fn generate_private_key(&mut self, is_server: bool) -> BigUint {
+    pub fn generate_private_key(&mut self) -> BigUint {
         let q = (&self.prime_num - &BigUint::from(1u8)) / &BigUint::from(2u8);
-        let mut rng = rand::rng();
-        self.private_key =
-            rng.random_biguint_range(&if is_server { 1u8.into() } else { 2u8.into() }, &q);
+        let upper = q.min(BigUint::from(1u8) << PRIVATE_KEY_BITS);
+        self.private_key = rand::rng().random_biguint_range(&2u8.into(), &upper);
         self.private_key.clone()
     }
 
@@ -320,3 +327,74 @@ impl DH {
 }
 
 pub(crate) const BUILTIN_SAFE_DH_GROUPS: &[&DhGroup] = &[&DH_GROUP14, &DH_GROUP16];
+
+#[cfg(all(test, feature = "kex-dh"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_key_is_short_and_exchange_agrees() {
+        for group in [
+            &DH_GROUP14,
+            &DH_GROUP15,
+            &DH_GROUP16,
+            &DH_GROUP17,
+            &DH_GROUP18,
+        ] {
+            let mut a = DH::new(group);
+            let mut b = DH::new(group);
+            for dh in [&mut a, &mut b] {
+                let key = dh.generate_private_key();
+                assert!(key >= BigUint::from(2u8));
+                assert!(key.bits() <= PRIVATE_KEY_BITS);
+            }
+            let (a_public, b_public) = (a.generate_public_key(), b.generate_public_key());
+            assert!(a.validate_public_key(&a_public));
+            assert_eq!(
+                a.compute_shared_secret(b_public),
+                b.compute_shared_secret(a_public)
+            );
+        }
+    }
+
+    #[test]
+    fn private_key_stays_below_q_for_small_groups() {
+        // p = 23, q = 11
+        let mut dh = DH::new(&DhGroup {
+            prime: DhGroupUInt::new(&[23]),
+            generator: DhGroupUInt::new(&[5]),
+        });
+        for _ in 0..100 {
+            let key = dh.generate_private_key();
+            assert!(key >= BigUint::from(2u8) && key < BigUint::from(11u8));
+        }
+    }
+
+    /// Times the DH work of one `server_dh` call for each group
+    /// `cargo test -p russh --release dh_exchange_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dh_exchange_timing() {
+        for (name, group) in [
+            ("group14", &DH_GROUP14),
+            ("group15", &DH_GROUP15),
+            ("group16", &DH_GROUP16),
+            ("group17", &DH_GROUP17),
+            ("group18", &DH_GROUP18),
+        ] {
+            let mut peer = DH::new(group);
+            peer.generate_private_key();
+            let peer_public = peer.generate_public_key();
+
+            let rounds = 5;
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut dh = DH::new(group);
+                dh.generate_private_key();
+                dh.generate_public_key();
+                dh.compute_shared_secret(peer_public.clone());
+            }
+            println!("{name}: {:?} per exchange", start.elapsed() / rounds);
+        }
+    }
+}

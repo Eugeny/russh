@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use russh::keys::Certificate;
 use russh::server::{Msg, Server as _, Session, VerifiedPublicKey};
 use russh::*;
 use tokio::net::TcpListener;
@@ -13,19 +12,16 @@ async fn main() {
         .filter_level(log::LevelFilter::Debug)
         .init();
 
-    let config = russh::server::Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(3600)),
-        auth_rejection_time: std::time::Duration::from_secs(3),
-        auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
-        keys: vec![
-            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
-                .unwrap(),
-        ],
-        preferred: Preferred {
-            // kex: std::borrow::Cow::Owned(vec![russh::kex::DH_GEX_SHA256]),
-            ..Preferred::default()
-        },
-        ..Default::default()
+    let mut config = russh::server::Config::default();
+    config.inactivity_timeout = Some(std::time::Duration::from_secs(3600));
+    config.auth_rejection_time = std::time::Duration::from_secs(3);
+    config.auth_rejection_time_initial = Some(std::time::Duration::from_secs(0));
+    config.keys = vec![
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap(),
+    ];
+    config.preferred = Preferred {
+        // kex: std::borrow::Cow::Owned(vec![russh::kex::DH_GEX_SHA256]),
+        ..Preferred::default()
     };
     let config = Arc::new(config);
     let mut sh = Server {
@@ -95,14 +91,6 @@ impl server::Handler for Server {
         &mut self,
         _: &str,
         _key: VerifiedPublicKey<'_>,
-    ) -> Result<server::Auth, Self::Error> {
-        Ok(server::Auth::Accept)
-    }
-
-    async fn auth_openssh_certificate(
-        &mut self,
-        _user: &str,
-        _certificate: &Certificate,
     ) -> Result<server::Auth, Self::Error> {
         Ok(server::Auth::Accept)
     }

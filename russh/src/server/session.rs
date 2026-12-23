@@ -7,7 +7,7 @@ use channels::WindowSizeRef;
 use kex::ServerKex;
 use log::debug;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
 use super::*;
@@ -25,7 +25,12 @@ pub struct Session {
     pub(crate) receiver: Receiver<Msg>,
     pub(crate) target_window_size: u32,
     pub(crate) pending_reads: Vec<Vec<u8>>,
-    pub(crate) pending_len: u32,
+    pub(crate) pending_len: u64,
+    /// Bound on `pending_len` for the current rekey. See `begin_rekey`
+    pub(crate) pending_limit: u64,
+    pub(crate) reads_receiver: UnboundedReceiver<crate::channels::ReadEvent>,
+    /// Peer channel opens that the handler has not answered yet
+    pub(crate) pending_channel_opens: usize,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
@@ -110,6 +115,7 @@ pub type ChannelOpenHandle = crate::ChannelOpenHandleInner<Msg>;
 /// Handle to a session, used to send messages to a client outside of
 /// the request/response cycle.
 pub struct Handle {
+    pub(crate) reads: UnboundedSender<crate::channels::ReadEvent>,
     pub(crate) priority_sender: UnboundedSender<Msg>,
     pub(crate) sender: Sender<Msg>,
     pub(crate) channel_buffer_size: usize,
@@ -246,7 +252,7 @@ impl Handle {
     /// confirmed that it allows agent forwarding. See
     /// [PROTOCOL.agent](https://datatracker.ietf.org/doc/html/draft-miller-ssh-agent).
     pub async fn channel_open_agent(&self) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -265,7 +271,7 @@ impl Handle {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -290,7 +296,7 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -313,7 +319,7 @@ impl Handle {
         &self,
         socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -335,7 +341,7 @@ impl Handle {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -357,7 +363,7 @@ impl Handle {
         &self,
         server_socket_path: A,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -377,7 +383,7 @@ impl Handle {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -395,7 +401,7 @@ impl Handle {
 
     async fn wait_channel_confirmation(
         &self,
-        mut receiver: Receiver<ChannelMsg>,
+        mut receiver: crate::channels::QueueReceiver,
         window_size_ref: WindowSizeRef,
     ) -> Result<Channel<Msg>, Error> {
         loop {
@@ -414,7 +420,12 @@ impl Handle {
                             max_packet_size,
                             window_size: window_size_ref,
                         },
-                        read_half: ChannelReadHalf { receiver },
+                        read_half: ChannelReadHalf {
+                            receiver,
+                            id,
+                            reads: self.reads.clone(),
+                            unreported: 0,
+                        },
                     });
                 }
                 Some(ChannelMsg::OpenFailure(reason)) => {
@@ -780,6 +791,17 @@ impl Session {
                     debug!("timeout");
                     return Err(crate::Error::InactivityTimeout.into());
                 }
+                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+                    let target = self.target_window_size;
+                    if let Some(ref mut enc) = self.common.encrypted
+                        && enc.data_read(channel, bytes, target)?
+                    {
+                        let window = handler.adjust_window(channel, self.target_window_size);
+                        if window > 0 {
+                            self.target_window_size = window
+                        }
+                    }
+                }
                 msg = self.priority_receiver.recv(), if !self.kex.active() => {
                     match msg {
                         Some(msg) => self.dispatch_msg(msg)?,
@@ -1098,6 +1120,7 @@ impl Session {
         pending: PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), Error> {
+        self.pending_channel_opens = self.pending_channel_opens.saturating_sub(1);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
@@ -1554,6 +1577,14 @@ impl Session {
     pub(crate) fn begin_rekey(&mut self) -> Result<(), Error> {
         debug!("beginning re-key");
         self.pending_len = 0;
+        // The peer may fill every receive window that it holds before it
+        // sees our KEXINIT
+        let windows = self
+            .common
+            .encrypted
+            .as_ref()
+            .map_or(0, |enc| enc.receive_window_total());
+        self.pending_limit = 2 * u64::from(self.common.config.window_size).max(windows);
         let mut kex = ServerKex::new(
             self.common.config.clone(),
             &self.common.remote_sshid,
@@ -1617,8 +1648,10 @@ mod tests {
     fn authenticated_session() -> Session {
         let config = Arc::new(crate::server::Config::default());
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
         let handle = Handle {
+            reads,
             priority_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
@@ -1667,6 +1700,9 @@ mod tests {
             target_window_size: config.window_size,
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_limit: 0,
+            reads_receiver,
+            pending_channel_opens: 0,
             channels: HashMap::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -1798,6 +1834,97 @@ mod tests {
         let enc = session.common.encrypted.as_mut().unwrap();
         enc.kex = KEXES.get(&crate::kex::CURVE25519).unwrap().make();
         enc.decompress = Decompress::None;
+    }
+
+    struct AcceptSessions(usize);
+
+    impl crate::server::Handler for AcceptSessions {
+        type Error = crate::Error;
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: crate::Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0 += 1;
+            reply.accept().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn local_close_counts_toward_channel_limit_until_reply() {
+        let mut session = authenticated_session();
+        Arc::get_mut(&mut session.common.config).unwrap().max_channels = 1;
+        let mut handler = AcceptSessions(0);
+        let mut open = vec![crate::msg::CHANNEL_OPEN];
+        open.extend(crate::tests::raw_no_crypto::channel_open_payload(b"session"));
+        session.process_packet(&mut handler, &open).await.unwrap();
+        let reply = session.priority_receiver.try_recv().unwrap();
+        session.dispatch_msg(reply).unwrap();
+        let id = *session.channels.keys().next().unwrap();
+        session.close(id).unwrap();
+
+        // Dropping the reader must not free a slot before the peer replies.
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.0, 1);
+        assert_eq!(session.pending_channel_opens, 0);
+
+        let mut close = vec![crate::msg::CHANNEL_CLOSE];
+        id.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.0, 2);
+    }
+
+    /// Replies to channel opens are held back during a rekey that we started.
+    /// At most `max_channels` opens may each hold a channel and a queued reply
+    #[tokio::test]
+    async fn channel_open_flood_during_stalled_rekey_is_bounded() {
+        const MAX_CHANNELS: usize = 4;
+        let mut session = authenticated_session();
+        allow_rekey(&mut session, crate::Limits::new(0, 0, Duration::from_secs(3600)));
+        Arc::get_mut(&mut session.common.config)
+            .unwrap()
+            .max_channels = MAX_CHANNELS;
+        session.flush().unwrap();
+        assert!(session.kex.active(), "the peer never answers this rekey");
+
+        let mut open = vec![crate::msg::CHANNEL_OPEN];
+        "session".encode(&mut open).unwrap();
+        for field in [0u32, 1024 * 1024, 32 * 1024] {
+            field.encode(&mut open).unwrap();
+        }
+        let mut handler = AcceptSessions(0);
+        for _ in 0..200 {
+            let mut pkt = session
+                .maybe_decompress(&incoming_packet(open.clone()))
+                .unwrap();
+            super::super::reply(&mut session, &mut handler, &mut pkt)
+                .await
+                .unwrap();
+        }
+        assert_eq!(handler.0, MAX_CHANNELS);
+        assert_eq!(session.pending_channel_opens, MAX_CHANNELS);
+
+        let mut queued = Vec::new();
+        while let Ok(msg) = session.priority_receiver.try_recv() {
+            queued.push(msg);
+        }
+        assert_eq!(queued.len(), MAX_CHANNELS);
+
+        // The opened channels still count against the limit
+        for msg in queued {
+            session.dispatch_msg(msg).unwrap();
+        }
+        assert_eq!(session.pending_channel_opens, 0);
+        assert_eq!(session.channels.len(), MAX_CHANNELS);
+        let mut pkt = session.maybe_decompress(&incoming_packet(open)).unwrap();
+        super::super::reply(&mut session, &mut handler, &mut pkt)
+            .await
+            .unwrap();
+        assert_eq!(handler.0, MAX_CHANNELS);
     }
 
     #[test]
