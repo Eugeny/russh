@@ -137,9 +137,10 @@ where
 mod explicit_curve_params {
     use super::*;
 
+    use hex_literal::hex;
     use der::{
         Reader, SliceReader, Tag, TagNumber, Tagged,
-        asn1::{AnyRef, ContextSpecific, UintRef},
+        asn1::{AnyRef, ContextSpecific, OctetStringRef, UintRef},
     };
 
     /// Try to parse an SEC1 EC key with full domain parameters.
@@ -171,7 +172,70 @@ mod explicit_curve_params {
         })
     }
 
-    /// Extract the named curve OID from full EC domain parameters.
+    type NistParams = (ObjectIdentifier, &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+
+    /// NIST domain parameters (prime, b, generator, order) as in SEC 2; `a` is always `p - 3`.
+    const NIST_CURVES: [NistParams; 3] = [
+        (
+            NistP256::OID,
+            &hex!("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+            &hex!("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"),
+            &hex!(
+                "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+                "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+            ),
+            &hex!("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+        ),
+        (
+            NistP384::OID,
+            &hex!(
+                "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+                "ffffffff0000000000000000ffffffff"
+            ),
+            &hex!(
+                "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875a"
+                "c656398d8a2ed19d2a85c8edd3ec2aef"
+            ),
+            &hex!(
+                "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a"
+                "385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc"
+                "29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+            ),
+            &hex!(
+                "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf"
+                "581a0db248b0a77aecec196accc52973"
+            ),
+        ),
+        (
+            NistP521::OID,
+            &hex!(
+                "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            ),
+            &hex!(
+                "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef1"
+                "09e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b50"
+                "3f00"
+            ),
+            &hex!(
+                "0400c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b"
+                "4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2"
+                "e5bd66011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd"
+                "17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94"
+                "769fd16650"
+            ),
+            &hex!(
+                "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                "fffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e9138"
+                "6409"
+            ),
+        ),
+    ];
+
+    /// Identify the NIST curve described by full EC domain parameters.
+    /// Prime, a, b, generator and order must all match: the prime alone does not
+    /// identify a curve (secp256k1 and the brainpool curves share NIST prime sizes).
+    /// Only uncompressed generators are accepted (what OpenSSL writes by default).
     /// Handles two formats:
     /// 1. Standard ECParameters: SEQUENCE { FieldID, Curve, base, order, cofactor }
     /// 2. Wrapped ECParameters: SEQUENCE { INTEGER version, SEQUENCE { FieldID, ... } }
@@ -179,7 +243,7 @@ mod explicit_curve_params {
         params.tag().assert_eq(Tag::Sequence)?;
 
         // Use a standalone SliceReader so we aren't required to consume all of ECParams
-        // (Curve, base, order, cofactor follow FieldID but are irrelevant here).
+        // (the optional cofactor follows the order and is irrelevant here).
         let mut seq = SliceReader::new(params.value())?;
 
         // Skip optional ECParameters version INTEGER
@@ -188,17 +252,33 @@ mod explicit_curve_params {
         }
 
         // FieldID ::= SEQUENCE { fieldType OID, parameters ANY }
-        seq.sequence(|field_id| {
+        // prime INTEGER — as_bytes() strips DER sign-extension leading zero
+        let prime = seq.sequence(|field_id| {
             let _field_oid: ObjectIdentifier = field_id.decode()?;
-            // prime INTEGER — as_bytes() strips DER sign-extension leading zero
-            let prime: UintRef = field_id.decode()?;
-            Ok(match prime.as_bytes().len() {
-                32 => NistP256::OID,
-                48 => NistP384::OID,
-                66 => NistP521::OID,
-                _ => return Err(Error::CouldNotReadKey),
-            })
-        })
+            field_id.decode::<UintRef<'_>>()
+        })?;
+        // Curve ::= SEQUENCE { a OCTET STRING, b OCTET STRING, seed BIT STRING OPTIONAL }
+        let (a, b) = seq.sequence(|curve| {
+            let a: &OctetStringRef = curve.decode()?;
+            let b: &OctetStringRef = curve.decode()?;
+            curve.drain(curve.remaining_len())?;
+            Ok::<_, der::Error>((a, b))
+        })?;
+        let base: &OctetStringRef = seq.decode()?;
+        let order: UintRef<'_> = seq.decode()?;
+
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        for (oid, p, nist_b, g, n) in NIST_CURVES {
+            if prime.as_bytes() == p
+                && a.split_last().zip(p.split_last()).is_some_and(|((al, ah), (_, ph))| *al == 0xfc && ah == ph)
+                && b == nist_b
+                && base.as_bytes() == g
+                && order.as_bytes() == n
+            {
+                return Ok(oid);
+            }
+        }
+        Err(Error::CouldNotReadKey)
     }
 
     /// Build an EcdsaKeypair from raw private key bytes and a curve OID.

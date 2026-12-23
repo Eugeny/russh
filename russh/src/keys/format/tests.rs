@@ -88,6 +88,67 @@ Aak=\n\
 
 #[cfg(feature = "key-ecdsa")]
 #[test]
+fn test_ec_p384_private_key_with_full_domain_params() {
+    // Generated with: openssl ecparam -name secp384r1 -genkey -param_enc explicit -noout
+    let key = "-----BEGIN EC PRIVATE KEY-----\n\
+MIIB+gIBAQQwnG/7ffFVe/cj8m4iKk+cPr3AlxdeJibU+sDJAUhHHq1NSJaa8rbd\n\
+4ozoCmOsCPDMoIIBWzCCAVcCAQEwPAYHKoZIzj0BAQIxAP//////////////////\n\
+///////////////////////+/////wAAAAAAAAAA/////zB7BDD/////////////\n\
+/////////////////////////////v////8AAAAAAAAAAP////wEMLMxL6fiPufk\n\
+mI4Fa+P4LRkYHZxu/oFBEgMUCI9QE4daxlY5jYou0Z0qhcjt0+wq7wMVAKM1kmqj\n\
+GaJ6HQCJamdzpIJ6zaxzBGEEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJU\n\
+KjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi/kpLcKfj0Hb0omhR86doxE7Xw\n\
+uMAKYLHOHX6BnXpDHXyQ6g5fAjEA////////////////////////////////x2NN\n\
+gfQ3Ld9YGg2ySLCneuzsGWrMxSlzAgEBoWQDYgAEbYJcZjFI6qHHKEg7+xgXPAIF\n\
+8gbJBr9yqKtOZ0skQt9IynANx75dohGAChGsqwHnRFakqqELeSw9kqS5yhMn2UKM\n\
+VxMRwVYDXLbApxcTpKhXUCej1DfODzUGrxNLZDM5\n\
+-----END EC PRIVATE KEY-----";
+    let pk = decode_secret_key(key, None).unwrap();
+    assert_eq!(pk.algorithm(), Algorithm::Ecdsa {
+        curve: ssh_key::EcdsaCurve::NistP384,
+    });
+}
+
+#[cfg(feature = "key-ecdsa")]
+#[test]
+fn test_ec_secp256k1_with_full_domain_params_is_rejected() {
+    // Same prime size as P-256, but a different curve: must not be read as nistp256 (issue #858).
+    // Generated with: openssl ecparam -name secp256k1 -genkey -param_enc explicit -noout
+    let key = "-----BEGIN EC PRIVATE KEY-----\n\
+MIIBUQIBAQQgjcOhIpsD7wbrwDI6pO95+QjPxoMDPgY7KYRAuy0+kiqggeMwgeAC\n\
+AQEwLAYHKoZIzj0BAQIhAP////////////////////////////////////7///wv\n\
+MEQEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABCAAAAAAAAAAAAAA\n\
+AAAAAAAAAAAAAAAAAAAAAAAAAAAABwRBBHm+Zn753LusVaBilc6HCwcCm/zbLc4o\n\
+2VnygVsW+BeYSDradyajxGVdpPv8DhEIqP0XtEimhVQZnEfQj/sQ1LgCIQD/////\n\
+///////////////+uq7c5q9IoDu/0l6M0DZBQQIBAaFEA0IABAi8c0/pcL2uFoez\n\
+wNCaA7bxPuRrcb99kuaS3DlcKO2GH5sGU5ZlypGpOWK6g2fW/bFtKWTwI/+FIln/\n\
+pExMkpc=\n\
+-----END EC PRIVATE KEY-----";
+    assert!(decode_secret_key(key, None).is_err());
+}
+
+#[cfg(feature = "key-ecdsa")]
+#[test]
+fn test_ec_brainpool_p384_with_full_domain_params_is_rejected() {
+    // Generated with: openssl ecparam -name brainpoolP384r1 -genkey -param_enc explicit -noout
+    let key = "-----BEGIN EC PRIVATE KEY-----\n\
+MIIB4wIBAQQwA1ZZT7nrq6/F4ZsFJS3pUqB7X1nC19P08hmKeV/uxaPbp/YNwkgM\n\
+cYQeFLAkySDVoIIBRDCCAUACAQEwPAYHKoZIzj0BAQIxAIy5HoKjOG0oD11vflDm\n\
+Qd8VL3EJ7VRWtBKx2hl/txEjrNOnKZAdGnGHRwATMQfsUzBkBDB7w4LGPYwVDDxy\n\
+CArOBa+gwr6ijk+yJ4cTkWXvupH5D4qlgUpQOtTrBKjH3SLOKCYEMASox90izigm\n\
+izm1VBbwRHwvt33hB9zSpi6IDqU+62LVfLQ5ApXbyZQ6t4aW+lBMEQRhBB0cZPBo\n\
+z0X/oqY6gbfBP2uIR6PnfvFP49t/yv4MvRDo6CbgNDbWRqrvh7LiR9SvHoq+HXUg\n\
++cKkXLHrjpXP1VJitwsp/uxYZOGcBU/5kSkoDkZGIXeRgRFCggNBJjxTFQIxAIy5\n\
+HoKjOG0oD11vflDmQd8VL3EJ7VRWsx8WbmysBCWnzzq2r2t/wxA7iDIC6QRlZQIB\n\
+AaFkA2IABAKCqQ8J3AC37RTQpfyVqM4E8VBD9mJwMtHOm5DMSURo2KwOOO9m9fBP\n\
+dLIzmDWAgT7CjWUVwZr77LJS4fnYzItMFEjLtZODvdD/9b3w6HuIUDA4aubRHTuH\n\
+m1/3ddaZrQ==\n\
+-----END EC PRIVATE KEY-----";
+    assert!(decode_secret_key(key, None).is_err());
+}
+
+#[cfg(feature = "key-ecdsa")]
+#[test]
 fn test_ec_malformed_der_returns_error() {
     // Completely invalid data — not valid SEC1 or PKCS#8
     let result = decode_secret_key("-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----", None);
