@@ -542,11 +542,7 @@ impl Session {
     }
 
     pub fn close(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        if let Some(ref mut enc) = self.common.encrypted {
-            enc.close(channel)
-        } else {
-            unreachable!()
-        }
+        self.common.close_channel(channel, &mut self.channels)
     }
 
     pub fn extended_data(

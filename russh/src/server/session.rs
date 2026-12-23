@@ -1172,11 +1172,7 @@ impl Session {
 
     /// Close a channel.
     pub fn close(&mut self, channel: ChannelId) -> Result<(), Error> {
-        if let Some(ref mut enc) = self.common.encrypted {
-            enc.close(channel)
-        } else {
-            unreachable!()
-        }
+        self.common.close_channel(channel, &mut self.channels)
     }
 
     /// Send EOF to a channel
@@ -1675,6 +1671,7 @@ mod tests {
                     server_mac: mac::NONE,
                     session_id: CryptoVec::new(),
                     channels: HashMap::new(),
+                    closing_channels: Default::default(),
                     last_channel_id: Wrapping(0),
                     write: Vec::new(),
                     write_cursor: 0,
@@ -1854,6 +1851,31 @@ mod tests {
             reply.accept().await;
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn local_close_counts_toward_channel_limit_until_reply() {
+        let mut session = authenticated_session();
+        Arc::get_mut(&mut session.common.config).unwrap().max_channels = 1;
+        let mut handler = AcceptSessions(0);
+        let mut open = vec![crate::msg::CHANNEL_OPEN];
+        open.extend(crate::tests::raw_no_crypto::channel_open_payload(b"session"));
+        session.process_packet(&mut handler, &open).await.unwrap();
+        let reply = session.priority_receiver.try_recv().unwrap();
+        session.dispatch_msg(reply).unwrap();
+        let id = *session.channels.keys().next().unwrap();
+        session.close(id).unwrap();
+
+        // Dropping the reader must not free a slot before the peer replies.
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.0, 1);
+        assert_eq!(session.pending_channel_opens, 0);
+
+        let mut close = vec![crate::msg::CHANNEL_CLOSE];
+        id.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.0, 2);
     }
 
     /// Replies to channel opens are held back during a rekey that we started.

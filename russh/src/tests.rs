@@ -636,8 +636,7 @@ mod channels {
         .await;
     }
 
-    /// Verify that the server-side CHANNEL_CLOSE handler delivers
-    /// `ChannelMsg::Close` before the channel stream ends.
+    /// Both the peer and the initiator should receive Close before the stream ends.
     #[tokio::test]
     async fn test_server_receives_close_on_client_close() {
         #[derive(Debug)]
@@ -690,8 +689,14 @@ mod channels {
             Client {},
             sh,
             |c| async move {
-                let ch = c.channel_open_session().await.unwrap();
+                let mut ch = c.channel_open_session().await.unwrap();
                 ch.close().await.unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    assert!(matches!(ch.wait().await, Some(ChannelMsg::Close)));
+                    assert!(ch.wait().await.is_none());
+                })
+                .await
+                .expect("client did not receive the server's close reply");
                 c
             },
             |s| async move {

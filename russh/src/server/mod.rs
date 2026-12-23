@@ -87,9 +87,9 @@ pub struct Config {
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream).
     /// Consecutive data counts as a single message. It is bounded by `window_size`
     pub channel_buffer_size: usize,
-    /// Maximum number of open channels on a connection. Channel opens that
-    /// the handler has not answered yet count too. Opens over the limit are
-    /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`
+    /// Maximum number of open channels on a connection. Pending opens and
+    /// channels awaiting a reply to a local CLOSE count toward the limit.
+    /// Further opens are refused with `SSH_OPEN_RESOURCE_SHORTAGE`.
     pub max_channels: usize,
     /// Internal event buffer size
     pub event_buffer_size: usize,
