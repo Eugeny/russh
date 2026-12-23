@@ -23,6 +23,9 @@ pub struct Session {
     pub(crate) sender: Handle,
     pub(crate) priority_receiver: UnboundedReceiver<Msg>,
     pub(crate) receiver: Receiver<Msg>,
+    /// A message taken from `receiver` that waits for an open reply queued
+    /// after it was taken. It goes before any later message from `receiver`.
+    pub(crate) taken_app_msg: Option<Msg>,
     pub(crate) target_window_size: u32,
     pub(crate) pending_reads: Vec<Vec<u8>>,
     pub(crate) pending_len: u64,
@@ -503,6 +506,25 @@ impl Session {
         }
     }
 
+    /// Takes the next message from `receiver` for the backlog drain, after its
+    /// priority check missed. A channel may have been accepted since then: its
+    /// open reply is returned first, or the message finds no channel and is
+    /// dropped. The message then waits in `taken_app_msg`, so each call
+    /// returns one message and the batch limit holds.
+    fn next_app_msg(&mut self) -> Option<Msg> {
+        let msg = match self.taken_app_msg.take() {
+            Some(msg) => msg,
+            None => self.receiver.try_recv().ok()?,
+        };
+        match self.priority_receiver.try_recv() {
+            Ok(reply) => {
+                self.taken_app_msg = Some(msg);
+                Some(reply)
+            }
+            Err(_) => Some(msg),
+        }
+    }
+
     /// Dispatch a single message received on the session's internal channel
     /// (sent via [`Handle`]). Shared by the `select!` receiver arm and the
     /// pre-`select!` backlog drain so the two can't drift apart.
@@ -696,9 +718,9 @@ impl Session {
                     // more to hand off right now", so treat them the same.
                     let msg = match self.priority_receiver.try_recv() {
                         Ok(msg) => msg,
-                        Err(_) => match self.receiver.try_recv() {
-                            Ok(msg) => msg,
-                            Err(_) => break,
+                        Err(_) => match self.next_app_msg() {
+                            Some(msg) => msg,
+                            None => break,
                         },
                     };
                     self.dispatch_msg(msg)?;
@@ -810,7 +832,9 @@ impl Session {
                         }
                     }
                 }
-                msg = self.receiver.recv(), if !self.kex.active() && !self.common.has_any_pending_data() => {
+                // The batch above ran out with a message taken; continue with it.
+                () = std::future::ready(()), if self.taken_app_msg.is_some() && !self.kex.active() && !self.common.has_any_pending_data() => {}
+                msg = self.receiver.recv(), if self.taken_app_msg.is_none() && !self.kex.active() && !self.common.has_any_pending_data() => {
                     // Channel open replies must be dispatched before any
                     // channel traffic queued after them: `msg` may be data for
                     // a channel whose confirmation is still sitting in the
@@ -1700,6 +1724,7 @@ mod tests {
             sender: handle,
             priority_receiver,
             receiver,
+            taken_app_msg: None,
             target_window_size: config.window_size,
             pending_reads: Vec::new(),
             pending_len: 0,
@@ -1710,6 +1735,69 @@ mod tests {
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
         }
+    }
+
+    /// A session whose backlog drain found no open reply, then a task that
+    /// accepts an incoming channel and sends "hello" on it.
+    async fn data_after_accept() -> (Session, Channel<Msg>) {
+        struct Offer(Option<(Channel<Msg>, ChannelOpenHandle)>);
+        impl crate::server::Handler for Offer {
+            type Error = Error;
+
+            async fn channel_open_session(
+                &mut self,
+                channel: Channel<Msg>,
+                reply: ChannelOpenHandle,
+                _: &mut Session,
+            ) -> Result<(), Error> {
+                self.0 = Some((channel, reply));
+                Ok(())
+            }
+        }
+
+        let mut session = authenticated_session();
+        let mut offer = Offer(None);
+        let mut packet = vec![msg::CHANNEL_OPEN];
+        "session".encode(&mut packet).unwrap();
+        for field in [42u32, 64, 32] {
+            field.encode(&mut packet).unwrap();
+        }
+        session.process_packet(&mut offer, &packet).await.unwrap();
+        let (channel, reply) = offer.0.unwrap();
+
+        assert!(session.priority_receiver.try_recv().is_err());
+        reply.accept().await;
+        session.handle().data(channel.id(), "hello").await.unwrap();
+        (session, channel)
+    }
+
+    #[tokio::test]
+    async fn backlog_data_follows_incoming_confirmation() {
+        let (mut session, _channel) = data_after_accept().await;
+        while let Some(msg) = session.next_app_msg() {
+            session.dispatch_msg(msg).unwrap();
+        }
+
+        let written = &session.common.encrypted.as_ref().unwrap().write;
+        crate::tests::assert_confirmation_then_data(written, &["hello"]);
+    }
+
+    #[tokio::test]
+    async fn backlog_keeps_taken_data_when_confirmation_takes_the_last_slot() {
+        let (mut session, channel) = data_after_accept().await;
+        // The confirmation is the last message this batch dispatches.
+        let reply = session.next_app_msg().unwrap();
+        assert!(session.taken_app_msg.is_some());
+        session.dispatch_msg(reply).unwrap();
+
+        // The next batch sends the taken data before data queued after it.
+        session.handle().data(channel.id(), "world").await.unwrap();
+        while let Some(msg) = session.next_app_msg() {
+            session.dispatch_msg(msg).unwrap();
+        }
+
+        let written = &session.common.encrypted.as_ref().unwrap().write;
+        crate::tests::assert_confirmation_then_data(written, &["hello", "world"]);
     }
 
     fn compressed_debug_payload(payload_len: usize) -> Vec<u8> {
