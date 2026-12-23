@@ -899,6 +899,7 @@ impl Session {
     pub fn writable_packet_size(&self, channel: &ChannelId) -> u32 {
         if let Some(ref enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(channel)
+            && !channel.local_close_sent
         {
             return channel
                 .sender_window_size
@@ -910,6 +911,7 @@ impl Session {
     pub fn window_size(&self, channel: &ChannelId) -> u32 {
         if let Some(ref enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(channel)
+            && !channel.local_close_sent
         {
             return channel.sender_window_size;
         }
@@ -919,6 +921,7 @@ impl Session {
     pub fn max_packet_size(&self, channel: &ChannelId) -> u32 {
         if let Some(ref enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(channel)
+            && !channel.local_close_sent
         {
             return channel.sender_maximum_packet_size;
         }
@@ -1084,6 +1087,7 @@ impl Session {
     pub fn channel_success(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get_mut(&channel)
+            && !channel.local_close_sent
         {
             assert!(channel.confirmed);
             if channel.wants_reply {
@@ -1102,6 +1106,7 @@ impl Session {
     pub fn channel_failure(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get_mut(&channel)
+            && !channel.local_close_sent
         {
             assert!(channel.confirmed);
             if channel.wants_reply {
@@ -1241,6 +1246,7 @@ impl Session {
     ) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             assert!(channel.confirmed);
             push_packet!(enc.write, {
@@ -1293,6 +1299,7 @@ impl Session {
     ) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             assert!(channel.confirmed);
             push_packet!(enc.write, {
@@ -1318,6 +1325,7 @@ impl Session {
     ) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
+            && !channel.local_close_sent
         {
             assert!(channel.confirmed);
             push_packet!(enc.write, {
