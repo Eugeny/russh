@@ -225,6 +225,7 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
     let mut host_patterns: Option<Vec<HostPattern>> = None;
     let mut config = HostConfig::default();
     let mut found_params = false;
+    let mut in_match = false;
 
     for line in contents.lines().map(|line| line.trim()) {
         if line.is_empty() || line.starts_with('#') {
@@ -238,11 +239,29 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
         if tokens.len() == 2 {
             let (key, value) = (tokens.first().unwrap_or(&""), tokens.get(1).unwrap_or(&""));
             let lower = key.to_lowercase();
+            if lower == "match" {
+                // `Match` blocks are not evaluated: flush the preceding `Host`
+                // block, then ignore directives until the next `Host` or `Match`.
+                if let Some(host_patterns) = host_patterns.take() {
+                    let host_config = std::mem::take(&mut config);
+                    entries.push(HostEntry {
+                        host_patterns,
+                        host_config,
+                    });
+                    found_params = false;
+                }
+                in_match = true;
+                continue;
+            }
+            if in_match && lower != "host" {
+                continue;
+            }
             if lower != "host" {
                 found_params = true;
             }
             match lower.as_str() {
                 "host" => {
+                    in_match = false;
                     let patterns = value
                         .split_ascii_whitespace()
                         .filter_map(|pattern| {
@@ -655,5 +674,83 @@ Host b.test_host
         let config = parse(CONFIG, "b.test_host").expect("config is invalid");
         assert_eq!("b", config.user());
         assert_eq!("alias_of_b", config.host());
+    }
+
+    #[test]
+    fn match_block_before_host() {
+        // https://github.com/Eugeny/russh/issues/699 (case 1); expected values
+        // match `ssh -G -F <file> my-server` with OpenSSH 9.5.
+        const CONFIG: &str = r#"
+Match host * exec "gpg-connect-agent UPDATESTARTUPTTY /bye"
+
+Host my-server
+    HostName 10.0.0.1
+    User admin
+"#;
+
+        let config = parse(CONFIG, "my-server").expect("config is valid");
+        assert_eq!("admin", config.user());
+        assert_eq!("10.0.0.1", config.host());
+    }
+
+    #[test]
+    fn match_block_does_not_bleed_into_preceding_host() {
+        // https://github.com/Eugeny/russh/issues/699 (case 2)
+        const CONFIG: &str = r#"
+Host my-server
+    HostName 10.0.0.1
+    User alice
+
+Match host *.internal
+    User bob
+    IdentityFile ~/.ssh/internal_key
+
+Host other-server
+    HostName 10.0.0.2
+"#;
+
+        let config = parse(CONFIG, "my-server").expect("config is valid");
+        assert_eq!("alice", config.user());
+        assert_eq!("10.0.0.1", config.host());
+        assert_eq!(None, config.host_config.identity_file);
+
+        let config = parse(CONFIG, "other-server").expect("config is valid");
+        assert_eq!("10.0.0.2", config.host());
+    }
+
+    #[test]
+    fn match_block_is_skipped_until_next_host() {
+        const CONFIG: &str = r#"
+Host one
+    User alice
+match host *.internal
+    User bob
+    Port 2222
+Host two
+    User carol
+"#;
+
+        let config = parse(CONFIG, "one").expect("config is valid");
+        assert_eq!("alice", config.user());
+        assert_eq!(22, config.port());
+
+        let config = parse(CONFIG, "two").expect("config is valid");
+        assert_eq!("carol", config.user());
+        assert_eq!(22, config.port());
+    }
+
+    #[test]
+    fn match_block_at_eof_is_skipped() {
+        const CONFIG: &str = r#"
+Host my-server
+    HostName 10.0.0.1
+    User alice
+Match all
+    User bob
+"#;
+
+        let config = parse(CONFIG, "my-server").expect("config is valid");
+        assert_eq!("alice", config.user());
+        assert_eq!("10.0.0.1", config.host());
     }
 }
