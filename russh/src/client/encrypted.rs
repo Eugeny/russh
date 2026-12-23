@@ -1060,9 +1060,13 @@ impl Session {
                         map_err!(ensure_end(&r))?;
                         debug!("no-more-sessions@openssh.com requests success");
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
-                        let result = if r.is_finished() {
-                            // If a specific port was requested, the reply has no data
+                    Some(GlobalRequestResponse::TcpIpForward {
+                        return_channel,
+                        allocate_port,
+                    }) => {
+                        let result = if !allocate_port {
+                            // RFC 4254 §7.1 defines reply data only for allocation, so a fixed-port
+                            // success ignores any data in the reply (no ensure_end, like OpenSSH).
                             Some(0)
                         } else {
                             match u32::decode(&mut r) {
@@ -1137,7 +1141,7 @@ impl Session {
                     Some(GlobalRequestResponse::NoMoreSessions) => {
                         warn!("no-more-sessions@openssh.com requests failure");
                     }
-                    Some(GlobalRequestResponse::TcpIpForward(return_channel)) => {
+                    Some(GlobalRequestResponse::TcpIpForward { return_channel, .. }) => {
                         let _ = return_channel.send(None);
                     }
                     Some(GlobalRequestResponse::CancelTcpIpForward(return_channel)) => {
