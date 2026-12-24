@@ -840,7 +840,7 @@ impl<H: Handler> Handle<H> {
         }
     }
 
-    /// See [`Handle::best_supported_rsa_hash`].
+    /// See [`Handle::server_signature_algorithms`].
     #[cfg(not(target_arch = "wasm32"))]
     async fn await_extension_info(&self, extension_name: String) -> Result<(), crate::Error> {
         let (sender, receiver) = oneshot::channel();
@@ -855,23 +855,20 @@ impl<H: Handler> Handle<H> {
         Ok(())
     }
 
-    /// Returns the best RSA hash algorithm supported by the server,
-    /// as indicated by the `server-sig-algs` extension.
-    /// If the server does not support the extension,
-    /// `None` is returned. In this case you may still attempt an authentication
-    /// with `rsa-sha2-256` or `rsa-sha2-512` and hope for the best.
-    /// If the server supports the extension, but does not support `rsa-sha2-*`,
-    /// `Some(None)` is returned.
+    /// Returns `server-sig-algs` (RFC 8308 §3.1) from the latest EXT_INFO in
+    /// server order. Names that cannot be parsed as [`Algorithm`] are skipped.
+    /// `None` means no list is currently advertised. `Some(vec![])` means the
+    /// advertised list contains no recognized algorithms.
     ///
-    /// Note that this method will wait for up to 1 second for the server to
-    /// send the extension info if it hasn't done so yet (except when running under
-    /// WebAssembly). Unfortunately the timing of the EXT_INFO message cannot be known
-    /// in advance (RFC 8308).
+    /// Before the first authentication request the list is server-wide.
+    /// OpenSSH may replace it once it learns the username. For example, if
+    /// using [`Handle::authenticate_none`] to discover authentication methods,
+    /// check its result first, then query the list before choosing a signature
+    /// algorithm. This method sends no authentication request.
     ///
-    /// If this method returns `None` once, then for most SSH servers
-    /// you can assume that it will return `None` every time.
-    pub async fn best_supported_rsa_hash(&self) -> Result<Option<Option<HashAlg>>, Error> {
-        // Wait for the extension info from the server
+    /// Waits up to one second for the first list during authentication, except
+    /// on WebAssembly. Once a list is available this never waits for an update.
+    pub async fn server_signature_algorithms(&self) -> Result<Option<Vec<Algorithm>>, Error> {
         #[cfg(not(target_arch = "wasm32"))]
         self.await_extension_info("server-sig-algs".into()).await?;
 
@@ -884,7 +881,16 @@ impl<H: Handler> Handle<H> {
             .await
             .map_err(|_| crate::Error::SendError)?;
 
-        if let Some(ssa) = receiver.await.map_err(|_| Error::Inconsistent)? {
+        receiver.await.map_err(|_| Error::Inconsistent)
+    }
+
+    /// Returns the best RSA hash from [`Handle::server_signature_algorithms`],
+    /// preferring SHA-512 over SHA-256. The same wait for the first list applies.
+    ///
+    /// Returns `Some(None)` if the only advertised RSA algorithm is `ssh-rsa`,
+    /// and `None` if no list or no RSA algorithm was advertised.
+    pub async fn best_supported_rsa_hash(&self) -> Result<Option<Option<HashAlg>>, Error> {
+        if let Some(ssa) = self.server_signature_algorithms().await? {
             let possible_algs = [
                 Some(ssh_key::HashAlg::Sha512),
                 Some(ssh_key::HashAlg::Sha256),
@@ -2217,9 +2223,22 @@ async fn reply<H: Handler>(
                             .kex_done(newkeys.kex.shared_secret_bytes(), &newkeys.names, session)
                             .await?;
 
+                        let send_ext_info = newkeys.names.send_ext_info_in_auth;
                         session
                             .common
                             .encrypted(initial_encrypted_state(session), newkeys);
+
+                        // OpenSSH PROTOCOL §1.10: request per-user server-sig-algs
+                        // immediately after the initial NEWKEYS, before userauth.
+                        if send_ext_info && !session.common.config.anonymous {
+                            session.common.packet_writer.write_packet(|w| {
+                                msg::EXT_INFO.encode(w)?;
+                                1u32.encode(w)?;
+                                "ext-info-in-auth@openssh.com".encode(w)?;
+                                "0".encode(w)?;
+                                Ok(())
+                            })?;
+                        }
 
                         if let Some(sender) = kex_done_signal.take() {
                             sender.send(agent_session_binding).unwrap_or(());
@@ -2264,6 +2283,7 @@ mod tests {
     use crate::kex::{KEXES, NONE};
     use crate::session::{CommonSession, Encrypted, EncryptedState, Exchange};
     use crate::sshbuffer::{PacketWriter, SSHBuffer};
+    use crate::tests::raw_no_crypto::{kexinit_payload, read_packet, ssh_packet};
     use crate::{CryptoVec, cipher, mac};
 
     struct TestHandler;
@@ -2617,13 +2637,213 @@ mod tests {
         assert!(handle.receiver.try_recv().is_err());
     }
 
+    fn ext_info(name: &str, data: &str) -> Vec<u8> {
+        let mut packet = vec![msg::EXT_INFO];
+        1u32.encode(&mut packet).unwrap();
+        name.encode(&mut packet).unwrap();
+        data.encode(&mut packet).unwrap();
+        packet
+    }
+
+    // Run the real client event loop against an in-memory peer. The test-only
+    // "none" exchange completes on KEXINIT and leaves the packets readable.
+    async fn ext_info_client(
+        client_enabled: bool,
+        server_kex: &str,
+        anonymous: bool,
+    ) -> (Handle<TestHandler>, tokio::io::DuplexStream) {
+        use crate::tests::raw_no_crypto::{no_crypto_preferred, read_ssh_id};
+
+        let mut preferred = no_crypto_preferred();
+        if client_enabled {
+            preferred
+                .kex
+                .to_mut()
+                .push(crate::kex::EXTENSION_SUPPORT_AS_CLIENT);
+        }
+        let config = Config {
+            preferred,
+            anonymous,
+            inactivity_timeout: Some(Duration::from_secs(5)),
+            ..Config::default()
+        };
+        let (mut peer, stream) = tokio::io::duplex(4096);
+        peer.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+        peer.write_all(&ssh_packet(&kexinit_payload(server_kex)))
+            .await
+            .unwrap();
+        let client = connect_stream(Arc::new(config), stream, TestHandler)
+            .await
+            .unwrap();
+        read_ssh_id(&mut peer).await.unwrap();
+        assert_eq!(
+            read_packet(&mut peer).await.unwrap().first(),
+            Some(&msg::KEXINIT)
+        );
+        assert_eq!(read_packet(&mut peer).await.unwrap(), [msg::NEWKEYS]);
+        (client, peer)
+    }
+
+    #[tokio::test]
+    async fn ext_info_in_auth_is_sent_once_after_initial_newkeys() {
+        for (client_enabled, server_kex, anonymous, expected) in [
+            (true, "none,ext-info-s", false, true),
+            (true, "none", false, false),
+            (true, "none,ext-info-c", false, false),
+            (false, "none,ext-info-s", false, false),
+            (true, "none,ext-info-s", true, false),
+        ] {
+            let (client, mut peer) = ext_info_client(client_enabled, server_kex, anonymous).await;
+            if expected {
+                assert_eq!(
+                    read_packet(&mut peer).await.unwrap(),
+                    ext_info("ext-info-in-auth@openssh.com", "0")
+                );
+            }
+
+            // Advertise the same markers on a rekey. No extra EXT_INFO may
+            // precede KEXINIT or follow NEWKEYS.
+            peer.write_all(&ssh_packet(&kexinit_payload(server_kex)))
+                .await
+                .unwrap();
+            assert_eq!(
+                read_packet(&mut peer).await.unwrap().first(),
+                Some(&msg::KEXINIT)
+            );
+            assert_eq!(read_packet(&mut peer).await.unwrap(), [msg::NEWKEYS]);
+            client
+                .disconnect(Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_packet(&mut peer).await.unwrap().first(),
+                Some(&msg::DISCONNECT)
+            );
+        }
+    }
+
+    // The first userauth request gives OpenSSH the username. Deliver any
+    // account-specific updates before its authentication reply.
+    async fn discover_auth_methods(
+        client: &mut Handle<TestHandler>,
+        peer: &mut tokio::io::DuplexStream,
+        replies: &[Vec<u8>],
+    ) -> AuthResult {
+        let server = async {
+            let mut service = vec![msg::SERVICE_REQUEST];
+            "ssh-userauth".encode(&mut service).unwrap();
+            assert_eq!(read_packet(peer).await.unwrap(), service);
+            let mut accept = vec![msg::SERVICE_ACCEPT];
+            "ssh-userauth".encode(&mut accept).unwrap();
+            peer.write_all(&ssh_packet(&accept)).await.unwrap();
+
+            let mut request = vec![msg::USERAUTH_REQUEST];
+            "alice".encode(&mut request).unwrap();
+            "ssh-connection".encode(&mut request).unwrap();
+            "none".encode(&mut request).unwrap();
+            assert_eq!(read_packet(peer).await.unwrap(), request);
+            for reply in replies {
+                peer.write_all(&ssh_packet(reply)).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(client.authenticate_none("alice"), server);
+        result.unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_signature_algorithms_follow_userauth_updates() {
+        let (mut client, mut peer) = ext_info_client(true, "none,ext-info-s", false).await;
+        let initial = ext_info("server-sig-algs", "ssh-ed25519,rsa-sha2-256,rsa-sha2-512");
+        peer.write_all(&ssh_packet(&initial)).await.unwrap();
+        assert_eq!(
+            read_packet(&mut peer).await.unwrap(),
+            ext_info("ext-info-in-auth@openssh.com", "0")
+        );
+
+        let rsa256 = Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        };
+        let rsa512 = Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512),
+        };
+        assert_eq!(
+            client.server_signature_algorithms().await.unwrap(),
+            Some(vec![Algorithm::Ed25519, rsa256.clone(), rsa512])
+        );
+        assert_eq!(
+            client.best_supported_rsa_hash().await.unwrap(),
+            Some(Some(HashAlg::Sha512))
+        );
+
+        let update = ext_info("server-sig-algs", "rsa-sha2-256");
+        let mut failure = vec![msg::USERAUTH_FAILURE];
+        "publickey".encode(&mut failure).unwrap();
+        failure.push(0);
+        let result = discover_auth_methods(&mut client, &mut peer, &[update, failure]).await;
+        assert!(!result.success());
+        assert_eq!(
+            client.server_signature_algorithms().await.unwrap(),
+            Some(vec![rsa256])
+        );
+        assert_eq!(
+            client.best_supported_rsa_hash().await.unwrap(),
+            Some(Some(HashAlg::Sha256))
+        );
+    }
+
+    #[tokio::test]
+    async fn server_signature_algorithms_distinguish_missing_and_empty_lists() {
+        for (list, expected, hash) in [
+            (None, None, None),
+            (Some(""), Some(vec![]), None),
+            (Some("unknown"), Some(vec![]), None),
+            (
+                Some("unknown,ssh-ed25519"),
+                Some(vec![Algorithm::Ed25519]),
+                None,
+            ),
+            (
+                Some("ssh-rsa"),
+                Some(vec![Algorithm::Rsa { hash: None }]),
+                Some(None),
+            ),
+        ] {
+            let (mut client, mut peer) = ext_info_client(true, "none", false).await;
+            if let Some(list) = list {
+                peer.write_all(&ssh_packet(&ext_info("server-sig-algs", list)))
+                    .await
+                    .unwrap();
+            }
+            let result =
+                discover_auth_methods(&mut client, &mut peer, &[vec![msg::USERAUTH_SUCCESS]]).await;
+            assert!(result.success());
+            assert_eq!(
+                client.server_signature_algorithms().await.unwrap(),
+                expected
+            );
+            assert_eq!(client.best_supported_rsa_hash().await.unwrap(), hash);
+        }
+    }
+
+    #[tokio::test]
+    async fn second_ext_info_without_signature_algorithms_supersedes_initial_list() {
+        let (mut client, mut peer) = ext_info_client(true, "none", false).await;
+        let initial = ext_info("server-sig-algs", "rsa-sha2-512");
+        peer.write_all(&ssh_packet(&initial)).await.unwrap();
+        let replies = [
+            ext_info("other@example.com", "0"),
+            vec![msg::USERAUTH_SUCCESS],
+        ];
+        let result = discover_auth_methods(&mut client, &mut peer, &replies).await;
+        assert!(result.success());
+        assert_eq!(client.server_signature_algorithms().await.unwrap(), None);
+        assert_eq!(client.best_supported_rsa_hash().await.unwrap(), None);
+    }
+
     #[tokio::test]
     async fn third_ext_info_is_rejected() {
         let (mut session, _sender, _reply) = keyboard_interactive_session();
-        let mut packet = vec![msg::EXT_INFO];
-        1u32.encode(&mut packet).unwrap();
-        "x".encode(&mut packet).unwrap();
-        b"".as_slice().encode(&mut packet).unwrap();
+        let packet = ext_info("x", "");
 
         for _ in 0..2 {
             session

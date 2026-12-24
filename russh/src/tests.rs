@@ -1371,7 +1371,7 @@ pub(crate) mod raw_no_crypto {
         Arc::new(config)
     }
 
-    fn no_crypto_preferred() -> Preferred {
+    pub(crate) fn no_crypto_preferred() -> Preferred {
         Preferred {
             host_key_certificates: Cow::Borrowed(&[]),
             kex: Cow::Owned(vec![kex::NONE]),
@@ -1440,7 +1440,7 @@ pub(crate) mod raw_no_crypto {
         payload
     }
 
-    fn ssh_packet(payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn ssh_packet(payload: &[u8]) -> Vec<u8> {
         let mut padding_len = 8 - ((5 + payload.len()) % 8);
         if padding_len < 4 {
             padding_len += 8;
@@ -1454,7 +1454,9 @@ pub(crate) mod raw_no_crypto {
         packet
     }
 
-    pub(crate) async fn read_packet(stream: &mut tokio::net::TcpStream) -> io::Result<Vec<u8>> {
+    pub(crate) async fn read_packet(
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> io::Result<Vec<u8>> {
         let mut len_buf = [0; 4];
         stream.read_exact(&mut len_buf).await?;
         let packet_len = BigEndian::read_u32(&len_buf) as usize;
@@ -1464,7 +1466,9 @@ pub(crate) mod raw_no_crypto {
         Ok(packet[1..packet.len() - padding_len].to_vec())
     }
 
-    async fn read_ssh_id(stream: &mut tokio::net::TcpStream) -> io::Result<Vec<u8>> {
+    pub(crate) async fn read_ssh_id(
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> io::Result<Vec<u8>> {
         let mut id = Vec::new();
         loop {
             let mut byte = [0];
