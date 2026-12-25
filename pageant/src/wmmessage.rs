@@ -130,6 +130,12 @@ impl MemoryMap {
             return Err(Error::from_win32());
         }
         let view = unsafe { MapViewOfFile(filemap, FILE_MAP_WRITE, 0, 0, 0) };
+        if view.Value.is_null() {
+            // Read the last error before CloseHandle can change it
+            let err = Error::from_win32();
+            let _ = unsafe { CloseHandle(filemap) };
+            return Err(err);
+        }
         Ok(Self {
             filemap,
             view,
@@ -143,7 +149,11 @@ impl MemoryMap {
     }
 
     fn write(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.pos + data.len() > self.length {
+        if self
+            .pos
+            .checked_add(data.len())
+            .is_none_or(|end| end > self.length)
+        {
             return Err(Error::Overflow);
         }
 
@@ -243,4 +253,52 @@ pub fn query_pageant_direct(cookie: String, msg: &[u8]) -> Result<Vec<u8>, Error
     buf.extend(map.read(size)?);
 
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::System::Memory::PAGE_READONLY;
+
+    use super::*;
+
+    fn unique_name() -> String {
+        format!("PageantTest{}", rand::random::<u64>())
+    }
+
+    #[test]
+    fn new_fails_if_the_view_cannot_be_mapped() -> Result<(), Error> {
+        let name = unique_name();
+        // `MemoryMap::new` opens this existing mapping, which cannot be mapped for writing
+        let file = File::open(std::env::current_exe()?)?;
+        let read_only = unsafe {
+            CreateFileMappingW(
+                HANDLE(file.as_raw_handle()),
+                None,
+                PAGE_READONLY,
+                0,
+                0,
+                &HSTRING::from(name.clone()),
+            )
+        }?;
+
+        let result = MemoryMap::new(name.clone(), _AGENT_MAX_MSGLEN);
+        assert!(matches!(result, Err(Error::WindowsError(_))));
+
+        // The name is only free again if `MemoryMap::new` closed its own handle
+        unsafe { CloseHandle(read_only) }?;
+        MemoryMap::new(name, _AGENT_MAX_MSGLEN)?.write(b"data")
+    }
+
+    #[test]
+    fn write_rejects_out_of_bounds_positions() -> Result<(), Error> {
+        let mut map = MemoryMap::new(unique_name(), _AGENT_MAX_MSGLEN)?;
+        for pos in [_AGENT_MAX_MSGLEN, usize::MAX] {
+            map.seek(pos);
+            assert!(matches!(map.write(&[0]), Err(Error::Overflow)));
+        }
+        Ok(())
+    }
 }
