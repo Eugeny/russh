@@ -276,11 +276,22 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
                     found_params = false;
                     host_patterns = Some(patterns);
                 }
-                "user" => config.user = Some(value.trim_start().to_string()),
-                "hostname" => config.hostname = Some(value.trim_start().to_string()),
+                // Scalar options keep the first obtained value (ssh_config(5)).
+                "user" => {
+                    config
+                        .user
+                        .get_or_insert_with(|| value.trim_start().to_string());
+                }
+                "hostname" => {
+                    config
+                        .hostname
+                        .get_or_insert_with(|| value.trim_start().to_string());
+                }
                 "port" => {
-                    if let Ok(port) = value.trim_start().parse::<u16>() {
-                        config.port = Some(port)
+                    if config.port.is_none()
+                        && let Ok(port) = value.trim_start().parse::<u16>()
+                    {
+                        config.port = Some(port);
                     }
                 }
                 "identityfile" => {
@@ -291,25 +302,37 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
                         config.identity_file = Some(vec![identity_file])
                     }
                 }
-                "proxycommand" => config.proxy_command = Some(value.trim_start().to_string()),
-                "proxyjump" => config.proxy_jump = Some(value.trim_start().to_string()),
+                "proxycommand" => {
+                    config
+                        .proxy_command
+                        .get_or_insert_with(|| value.trim_start().to_string());
+                }
+                "proxyjump" => {
+                    config
+                        .proxy_jump
+                        .get_or_insert_with(|| value.trim_start().to_string());
+                }
                 "addkeystoagent" => {
-                    let value = match value.to_lowercase().as_str() {
-                        "yes" => AddKeysToAgent::Yes,
-                        "confirm" => AddKeysToAgent::Confirm,
-                        "ask" => AddKeysToAgent::Ask,
-                        _ => AddKeysToAgent::No,
-                    };
-                    config.add_keys_to_agent = Some(value)
+                    config.add_keys_to_agent.get_or_insert_with(|| {
+                        match value.to_lowercase().as_str() {
+                            "yes" => AddKeysToAgent::Yes,
+                            "confirm" => AddKeysToAgent::Confirm,
+                            "ask" => AddKeysToAgent::Ask,
+                            _ => AddKeysToAgent::No,
+                        }
+                    });
                 }
                 "userknownhostsfile" => {
-                    config.user_known_hosts_file =
-                        Some(value.trim_start().strip_quotes().expand_home()?);
+                    if config.user_known_hosts_file.is_none() {
+                        config.user_known_hosts_file =
+                            Some(value.trim_start().strip_quotes().expand_home()?);
+                    }
                 }
-                "stricthostkeychecking" => match value.to_lowercase().as_str() {
-                    "no" => config.strict_host_key_checking = Some(false),
-                    _ => config.strict_host_key_checking = Some(true),
-                },
+                "stricthostkeychecking" => {
+                    config
+                        .strict_host_key_checking
+                        .get_or_insert_with(|| value.to_lowercase() != "no");
+                }
                 key => {
                     debug!("{key:?}");
                 }
@@ -655,5 +678,55 @@ Host b.test_host
         let config = parse(CONFIG, "b.test_host").expect("config is invalid");
         assert_eq!("b", config.user());
         assert_eq!("alias_of_b", config.host());
+    }
+    #[test]
+    fn first_scalar_value_wins_within_host_block() {
+        const CONFIG: &str = r#"
+Host web
+    HostName original.test
+    HostName fallback.test
+    User alice
+    User bob
+    Port 2222
+    Port 2200
+    IdentityFile /path/to/id_first
+    IdentityFile /path/to/id_second
+    ProxyCommand nc %h %p
+    ProxyCommand ssh -W %h:%p bastion
+    ProxyJump jump1.test
+    ProxyJump jump2.test
+    AddKeysToAgent confirm
+    AddKeysToAgent no
+    UserKnownHostsFile /path/to/known_hosts_first
+    UserKnownHostsFile /path/to/known_hosts_second
+    StrictHostKeyChecking no
+    StrictHostKeyChecking yes
+"#;
+        let config = parse(CONFIG, "web").expect("parse");
+        assert_eq!("original.test", config.host());
+        assert_eq!("alice", config.user());
+        assert_eq!(2222, config.port());
+        // IdentityFile accumulates rather than keeping only the first value.
+        assert_eq!(
+            Some(vec![
+                PathBuf::from("/path/to/id_first"),
+                PathBuf::from("/path/to/id_second"),
+            ]),
+            config.host_config.identity_file
+        );
+        assert_eq!(
+            Some("nc %h %p"),
+            config.host_config.proxy_command.as_deref()
+        );
+        assert_eq!(Some("jump1.test"), config.host_config.proxy_jump.as_deref());
+        assert_eq!(
+            Some(AddKeysToAgent::Confirm),
+            config.host_config.add_keys_to_agent
+        );
+        assert_eq!(
+            Some(Path::new("/path/to/known_hosts_first")),
+            config.host_config.user_known_hosts_file.as_deref()
+        );
+        assert_eq!(Some(false), config.host_config.strict_host_key_checking);
     }
 }
