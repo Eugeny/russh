@@ -123,7 +123,6 @@ impl Drop for Session {
 }
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 enum Reply {
     AuthSuccess,
     AuthFailure {
@@ -135,7 +134,7 @@ enum Reply {
         data: Vec<u8>,
     },
     SignRequestCert {
-        cert: Certificate,
+        cert: Box<Certificate>,
         hash_alg: Option<HashAlg>,
         data: Vec<u8>,
     },
@@ -158,7 +157,6 @@ enum Reply {
 }
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 pub enum Msg {
     Authenticate {
         user: String,
@@ -556,7 +554,10 @@ impl<H: Handler> Handle<H> {
         self.sender
             .send(Msg::Authenticate {
                 user,
-                method: auth::Method::OpenSshCertificate { key, cert },
+                method: auth::Method::OpenSshCertificate {
+                    key,
+                    cert: Box::new(cert),
+                },
             })
             .await
             .map_err(|_| crate::Error::SendError)?;
@@ -748,7 +749,10 @@ impl<H: Handler> Handle<H> {
             .sender
             .send(Msg::Authenticate {
                 user,
-                method: auth::Method::FutureCertificate { cert, hash_alg },
+                method: auth::Method::FutureCertificate {
+                    cert: Box::new(cert),
+                    hash_alg,
+                },
             })
             .await
             .is_err()
@@ -773,7 +777,7 @@ impl<H: Handler> Handle<H> {
                     hash_alg,
                     data,
                 }) => {
-                    let data = signer.auth_sign(&cert.into(), hash_alg, data).await;
+                    let data = signer.auth_sign(&(*cert).into(), hash_alg, data).await;
                     let data = match data {
                         Ok(data) => data,
                         Err(e) => {
