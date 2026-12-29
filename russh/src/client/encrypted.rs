@@ -349,7 +349,7 @@ impl Session {
                                     self.common.buffer.clear();
                                     let i = enc.client_make_to_sign(
                                         &self.common.auth_user,
-                                        &PublicKeyOrCertificate::Certificate(cert.clone()),
+                                        &PublicKeyOrCertificate::Certificate(cert.as_ref().clone()),
                                         hash_alg,
                                         &mut self.common.buffer,
                                     )?;
@@ -1489,7 +1489,7 @@ mod tests {
                 .write_auth_request(
                     "alice",
                     &auth::Method::FutureCertificate {
-                        cert: certificate.clone(),
+                        cert: Box::new(certificate.clone()),
                         hash_alg,
                     },
                 )
@@ -1780,7 +1780,7 @@ impl Encrypted {
                 // use the same hash (RFC 8332 §3)
                 let i0 = self.client_make_to_sign(
                     user,
-                    &PublicKeyOrCertificate::Certificate(cert.clone()),
+                    &PublicKeyOrCertificate::Certificate(cert.as_ref().clone()),
                     key.hash_alg(),
                     buffer,
                 )?;

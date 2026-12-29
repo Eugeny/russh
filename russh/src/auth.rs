@@ -271,7 +271,6 @@ impl<R: AsyncRead + AsyncWrite + Unpin + Send> Signer
     }
 }
 
-#[allow(clippy::large_enum_variant)]
 pub enum Method {
     None,
     Password {
@@ -285,7 +284,7 @@ pub enum Method {
     },
     OpenSshCertificate {
         key: PrivateKeyWithHashAlg,
-        cert: Certificate,
+        cert: Box<Certificate>,
     },
     FuturePublicKey {
         key: ssh_key::PublicKey,
@@ -294,7 +293,7 @@ pub enum Method {
     /// Certificate-based authentication using an external signer (e.g., SSH agent).
     /// The certificate is sent to the server, but signing is delegated to the signer.
     FutureCertificate {
-        cert: Certificate,
+        cert: Box<Certificate>,
         hash_alg: Option<HashAlg>,
     },
     KeyboardInteractive {
