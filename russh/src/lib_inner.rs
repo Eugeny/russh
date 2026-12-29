@@ -497,6 +497,16 @@ impl Display for ChannelId {
     }
 }
 
+#[derive(Debug, Default)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum ReceiveWindowMode {
+    #[default]
+    Automatic,
+    Manual {
+        peer_eof: bool,
+    },
+}
+
 /// The parameters of a channel.
 #[derive(Debug)]
 pub(crate) struct ChannelParams {
@@ -507,6 +517,7 @@ pub(crate) struct ChannelParams {
     /// Received data queued to the [`Channel`] and not read yet. Its window is
     /// returned to the peer once it is read
     unread: u32,
+    receive_window_mode: ReceiveWindowMode,
     recipient_maximum_packet_size: u32,
     sender_maximum_packet_size: u32,
     /// Has the other side confirmed the channel?
@@ -577,8 +588,8 @@ pub struct PendingChannelOpen {
 /// A handle passed to channel-open callbacks that the handler uses to
 /// accept or reject the incoming channel request.
 ///
-/// Dropping the handle without calling [`accept`](ChannelOpenHandle::accept) or
-/// [`reject`](ChannelOpenHandle::reject) automatically sends an
+/// Dropping the handle without calling [`accept`](Self::accept) or
+/// [`reject`](Self::reject) automatically sends an
 /// `AdministrativelyProhibited` rejection.
 pub struct ChannelOpenHandleInner<M: Send> {
     sender: tokio::sync::mpsc::UnboundedSender<M>,

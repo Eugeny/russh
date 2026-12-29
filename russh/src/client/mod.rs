@@ -2922,6 +2922,7 @@ mod tests {
                 recipient_window_size: 1 << 20,
                 sender_window_size: 1 << 20,
                 unread: 0,
+                receive_window_mode: Default::default(),
                 recipient_maximum_packet_size: 32768,
                 sender_maximum_packet_size: 32768,
                 confirmed: true,

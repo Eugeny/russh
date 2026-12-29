@@ -294,6 +294,36 @@ pub(crate) enum DataReceived {
     WindowAdjusted,
 }
 
+impl ChannelParams {
+    pub(crate) fn debit_receive_window(&mut self, bytes: usize) -> bool {
+        if bytes > self.sender_window_size as usize {
+            return false;
+        }
+        self.sender_window_size -= bytes as u32;
+        true
+    }
+
+    pub(crate) fn send_window_adjust(
+        &mut self,
+        write: &mut Vec<u8>,
+        bytes: u32,
+    ) -> Result<(), crate::Error> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let new_size = self.sender_window_size.checked_add(bytes).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "receive window overflow")
+        })?;
+        push_packet!(write, {
+            write.push(msg::CHANNEL_WINDOW_ADJUST);
+            self.recipient_channel.encode(write)?;
+            bytes.encode(write)?;
+        });
+        self.sender_window_size = new_size;
+        Ok(())
+    }
+}
+
 impl Encrypted {
     pub fn byte(&mut self, channel: ChannelId, msg: u8) -> Result<(), crate::Error> {
         if let Some(channel) = self.channels.get(&channel) {
@@ -351,20 +381,13 @@ impl Encrypted {
             );
             // Ignore extra data.
             // https://tools.ietf.org/html/rfc4254#section-5.2
-            if data.len() as u32 <= channel.sender_window_size {
-                channel.sender_window_size -= data.len() as u32;
-            }
+            channel.debit_receive_window(data.len());
             if channel.sender_window_size < target / 2 {
                 debug!(
                     "sender_window_size {:?}, target {:?}",
                     channel.sender_window_size, target
                 );
-                push_packet!(self.write, {
-                    self.write.push(msg::CHANNEL_WINDOW_ADJUST);
-                    channel.recipient_channel.encode(&mut self.write)?;
-                    (target - channel.sender_window_size).encode(&mut self.write)?;
-                });
-                channel.sender_window_size = target;
+                channel.send_window_adjust(&mut self.write, target - channel.sender_window_size)?;
                 return Ok(true);
             }
         }
@@ -416,10 +439,9 @@ impl Encrypted {
         let Some(channel) = self.channels.get_mut(&channel) else {
             return false;
         };
-        if len as u64 > u64::from(channel.sender_window_size) {
+        if !channel.debit_receive_window(len) {
             return false;
         }
-        channel.sender_window_size -= len as u32;
         channel.unread = channel.unread.saturating_add(len as u32);
         true
     }
@@ -435,16 +457,13 @@ impl Encrypted {
         bytes: Option<u32>,
         target: u32,
     ) -> Result<bool, crate::Error> {
-        if let Some(channel) = self.channels.get_mut(&channel) {
+        if let Some(channel) = self.channels.get_mut(&channel)
+            && let crate::ReceiveWindowMode::Automatic = channel.receive_window_mode
+        {
             channel.unread = bytes.map_or(0, |bytes| channel.unread.saturating_sub(bytes));
             let held = channel.sender_window_size.saturating_add(channel.unread);
             if target.saturating_sub(held) > (target / READ_REFILL_STEP).max(1) {
-                push_packet!(self.write, {
-                    self.write.push(msg::CHANNEL_WINDOW_ADJUST);
-                    channel.recipient_channel.encode(&mut self.write)?;
-                    (target - held).encode(&mut self.write)?;
-                });
-                channel.sender_window_size += target - held;
+                channel.send_window_adjust(&mut self.write, target - held)?;
                 return Ok(true);
             }
         }
@@ -892,6 +911,7 @@ impl Encrypted {
                     sender_channel: ChannelId(self.last_channel_id.0),
                     sender_window_size: window_size,
                     unread: 0,
+                    receive_window_mode: Default::default(),
                     recipient_window_size: 0,
                     sender_maximum_packet_size: maxpacket,
                     recipient_maximum_packet_size: 0,
@@ -1024,6 +1044,7 @@ mod tests {
             recipient_window_size: 1024,
             sender_window_size: 1024,
             unread: 0,
+            receive_window_mode: Default::default(),
             recipient_maximum_packet_size: 1024,
             sender_maximum_packet_size: 1024,
             confirmed: true,
@@ -1080,6 +1101,7 @@ mod tests {
             recipient_window_size: window_size,
             sender_window_size: 1024,
             unread: 0,
+            receive_window_mode: Default::default(),
             recipient_maximum_packet_size: 1024,
             sender_maximum_packet_size: 1024,
             confirmed: true,
