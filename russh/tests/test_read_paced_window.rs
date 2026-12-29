@@ -255,3 +255,30 @@ async fn interleaved_small_packets_to_an_unread_channel_stall_nothing_else() -> 
     })
     .await?
 }
+
+/// Each window that the peer grants for output leaves a notice in the queue of
+/// the input. Input that arrives behind many of them must not stall the session
+#[tokio::test]
+async fn window_adjustments_of_an_unread_channel_stall_nothing() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let mut connection = connect().await?;
+        let (mut outgoing, mut unread) = connection.open().await?;
+        let adjustments = 2 * server::Config::default().channel_buffer_size;
+        for _ in 0..adjustments * WINDOW as usize / UPLOAD {
+            let output = upload(&unread);
+            read(&mut outgoing, UPLOAD).await;
+            output.await??;
+        }
+
+        for _ in 0..2 {
+            outgoing.data_bytes(bytes::Bytes::from_static(b"x")).await?;
+            let output = upload(&unread);
+            read(&mut outgoing, UPLOAD).await;
+            output.await??;
+        }
+
+        read(&mut unread, 2).await;
+        Ok(())
+    })
+    .await?
+}

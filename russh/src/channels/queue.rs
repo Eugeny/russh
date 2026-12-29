@@ -5,7 +5,8 @@
 //! by their number. Many small packets would fill the queue before the window
 //! is spent and stall the session for every channel. Data that arrives behind
 //! other data of any kind is appended to it and takes no new slot. Empty data
-//! packets cost the peer no window and are not queued
+//! packets cost the peer no window and are not queued. Window adjustments take
+//! no slot either, because only the last one matters
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,6 +38,9 @@ fn data_parts(msg: &ChannelMsg) -> Option<(Option<u32>, &Bytes)> {
 struct State {
     entries: VecDeque<Entry>,
     capacity: usize,
+    /// The last window adjustment that was not received yet. In `entries` it
+    /// would keep data apart that shares a slot otherwise
+    adjusted: Option<u32>,
     sender_gone: bool,
     receiver_closed: bool,
     /// The session is the only sender. There is one receiver
@@ -47,6 +51,10 @@ struct State {
 impl State {
     /// `Err` returns a message that needs a slot when none is free
     fn push(&mut self, msg: ChannelMsg) -> Result<(), ChannelMsg> {
+        if let ChannelMsg::WindowAdjusted { new_size } = msg {
+            self.adjusted = Some(new_size);
+            return Ok(());
+        }
         let Some((ext, data)) = data_parts(&msg) else {
             return self.push_entry(msg);
         };
@@ -76,6 +84,16 @@ impl State {
     }
 
     fn pop(&mut self) -> Option<ChannelMsg> {
+        // Data goes first, so that many adjustments cannot hold it up. Everything
+        // else goes last, so that nothing follows the end of the channel
+        let has_data = match self.entries.front() {
+            Some(Entry::Msg(msg)) => data_parts(msg).is_some(),
+            Some(Entry::Data(..)) => true,
+            None => false,
+        };
+        if !has_data && let Some(new_size) = self.adjusted.take() {
+            return Some(ChannelMsg::WindowAdjusted { new_size });
+        }
         let Some(Entry::Data(buf, stretches)) = self.entries.front_mut() else {
             return match self.entries.pop_front()? {
                 Entry::Msg(msg) => Some(msg),
@@ -138,6 +156,7 @@ pub fn queue(capacity: usize) -> (QueueSender, QueueReceiver) {
     let shared = Arc::new(Shared(Mutex::new(State {
         entries: VecDeque::new(),
         capacity: capacity.max(1),
+        adjusted: None,
         sender_gone: false,
         receiver_closed: false,
         sender_waker: None,
@@ -230,6 +249,7 @@ impl QueueReceiver {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
 
+    /// Whether nothing is queued that takes a slot
     pub fn is_empty(&self) -> bool {
         self.0.lock().entries.is_empty()
     }
@@ -333,6 +353,32 @@ mod tests {
             Some(ChannelMsg::ExtendedData { data, ext: 1 }) => assert_eq!(&data[..], b"ij"),
             other => panic!("unexpected {other:?}"),
         }
+        assert!(receiver.is_empty());
+    }
+
+    #[tokio::test]
+    async fn window_adjustments_take_no_slot() {
+        let (sender, mut receiver) = queue(2);
+        for new_size in 0..1000 {
+            sender.try_send(data(b"a")).expect("joins the data");
+            sender
+                .try_send(ChannelMsg::WindowAdjusted { new_size })
+                .expect("no slot");
+        }
+        sender.try_send(ChannelMsg::Eof).expect("second slot");
+        sender
+            .try_send(ChannelMsg::WindowAdjusted { new_size: 1000 })
+            .expect("no slot");
+
+        match receiver.recv().await {
+            Some(ChannelMsg::Data { data }) => assert_eq!(data.len(), 1000),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            receiver.recv().await,
+            Some(ChannelMsg::WindowAdjusted { new_size: 1000 })
+        ));
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Eof)));
         assert!(receiver.is_empty());
     }
 
