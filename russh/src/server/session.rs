@@ -675,7 +675,7 @@ impl Session {
         #[allow(clippy::panic)] // false positive in macro
         while !self.common.disconnected {
             self.common.received_data = false;
-            let mut sent_keepalive = false;
+            let mut keepalive_elapsed = false;
 
             // Drain messages already queued on the session channel (e.g. shell
             // output pushed via `Handle::data()` from a spawned task) before
@@ -779,13 +779,19 @@ impl Session {
                     debug!("rekey time limit reached");
                 }
                 () = &mut keepalive_timer => {
-                    self.common.alive_timeouts = self.common.alive_timeouts.saturating_add(1);
-                    if self.common.config.keepalive_max != 0 && self.common.alive_timeouts > self.common.config.keepalive_max {
-                        debug!("Timeout, client not responding to keepalives");
-                        return Err(crate::Error::KeepaliveTimeout.into());
+                    keepalive_elapsed = true;
+                    // `InitCompression` is signed in too: it lasts until the
+                    // client's next packet.
+                    if let Some(ref enc) = self.common.encrypted
+                        && matches!(enc.state, EncryptedState::InitCompression | EncryptedState::Authenticated)
+                    {
+                        self.common.alive_timeouts = self.common.alive_timeouts.saturating_add(1);
+                        if self.common.config.keepalive_max != 0 && self.common.alive_timeouts > self.common.config.keepalive_max {
+                            debug!("Timeout, client not responding to keepalives");
+                            return Err(crate::Error::KeepaliveTimeout.into());
+                        }
+                        self.keepalive_request()?;
                     }
-                    sent_keepalive = true;
-                    self.keepalive_request()?;
                 }
                 () = &mut inactivity_timer => {
                     debug!("timeout");
@@ -845,7 +851,7 @@ impl Session {
                 // data from it.
                 self.common.alive_timeouts = 0;
             }
-            if (self.common.received_data || sent_keepalive)
+            if (self.common.received_data || keepalive_elapsed)
                 && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     keepalive_timer.as_mut().as_pin_mut(),
                     self.common.config.keepalive_interval,
@@ -853,7 +859,7 @@ impl Session {
             {
                 sleep.as_mut().reset(tokio::time::Instant::now() + d);
             }
-            if !sent_keepalive
+            if !keepalive_elapsed
                 && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     inactivity_timer.as_mut().as_pin_mut(),
                     self.common.config.inactivity_timeout,

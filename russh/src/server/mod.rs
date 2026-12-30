@@ -99,7 +99,7 @@ pub struct Config {
     pub max_auth_attempts: usize,
     /// Time after which the connection is garbage-collected.
     pub inactivity_timeout: Option<std::time::Duration>,
-    /// If nothing is received from the client for this amount of time, send a keepalive message.
+    /// If nothing is received from the client for this amount of time after it has signed in, send a keepalive message.
     pub keepalive_interval: Option<std::time::Duration>,
     /// If this many keepalives have been sent without reply, close the connection.
     pub keepalive_max: usize,
