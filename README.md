@@ -187,6 +187,8 @@ Exceptions are reviewed and justified manually.
   - Uses `russh::client` and `russh_sftp::client` to access the virtual machine instances.
 - [ferrissh](https://crates.io/crates/ferrissh) - An async SSH CLI scraper library for network device automation in Rust.
   - Uses `russh::client` for SSH transport, authentication, and interactive PTY sessions.
+- [Wharfterm](https://github.com/majidninja/wharfterm) - A desktop terminal and remote-access client (SSH, SFTP, tunnels, RDP/VNC, serial) for Linux, Windows and macOS.
+  - Uses `russh::client` for sessions, jump hosts and tunnels with post-quantum key exchange, and `russh_sftp::client` for its file panel.
 - [Yazi](https://github.com/sxyazi/yazi) - Blazing fast terminal file manager written in Rust, based on async I/O.
   - Uses `russh::client` to implement an async SFTP provider for remote file management.
 - [GitArena](https://github.com/mellowagain/gitarena) - Software development platform with built-in VCS, issue tracking and code review.
