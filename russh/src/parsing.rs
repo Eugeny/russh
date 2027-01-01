@@ -14,6 +14,15 @@ pub(crate) fn ensure_end(reader: &Decoder<impl Reader>) -> Result<(), crate::Err
     Ok(reader.ensure_finished()?)
 }
 
+/// Decode a text meant for people, such as a banner or an error message.
+///
+/// The RFCs define these as UTF-8, but servers send other encodings too, and
+/// nothing in the protocol depends on them: invalid sequences are replaced by
+/// U+FFFD instead of ending the connection.
+pub(crate) fn decode_text(reader: &mut Decoder<impl Reader>) -> Result<String, ssh_encoding::Error> {
+    Ok(String::from_utf8_lossy(&Vec::<u8>::decode(reader)?).into_owned())
+}
+
 #[derive(Debug)]
 pub struct OpenChannelMessage {
     pub typ: ChannelType,

@@ -26,7 +26,7 @@ use crate::cert::PublicKeyOrCertificate;
 use crate::client::{ChannelOpenHandle, Handler, Msg, Prompt, Reply, Session};
 use crate::helpers::{AlgorithmExt, NameList, sign_with_hash_alg};
 use crate::keys::key::parse_public_key;
-use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
+use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, decode_text, ensure_end};
 use crate::session::{DataReceived, Encrypted, EncryptedState, GlobalRequestResponse};
 use crate::{
     Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelParams, CryptoVec, Error, MethodSet,
@@ -148,8 +148,8 @@ impl Session {
                         }
                         Some((&msg::USERAUTH_BANNER, r)) => {
                             let mut r = map_err!(Decoder::new(r))?;
-                            let banner = map_err!(String::decode(&mut r))?;
-                            let _language_tag = map_err!(String::decode(&mut r))?;
+                            let banner = map_err!(decode_text(&mut r))?;
+                            let _language_tag = map_err!(decode_text(&mut r))?;
                             map_err!(ensure_end(&r))?;
                             client.auth_banner(&banner, self).await?;
                             return Ok(());
@@ -230,11 +230,11 @@ impl Session {
                                 debug!("keyboard_interactive");
 
                                 // read fields
-                                let name = map_err!(String::decode(&mut r))?;
+                                let name = map_err!(decode_text(&mut r))?;
 
-                                let instructions = map_err!(String::decode(&mut r))?;
+                                let instructions = map_err!(decode_text(&mut r))?;
 
-                                let _lang = map_err!(String::decode(&mut r))?;
+                                let _lang = map_err!(decode_text(&mut r))?;
                                 let n_prompts = map_err!(u32::decode(&mut r))?;
 
                                 // read prompts
@@ -246,7 +246,7 @@ impl Session {
                                 }
                                 let mut prompts = Vec::with_capacity(n_prompts);
                                 for _i in 0..n_prompts {
-                                    let prompt = map_err!(String::decode(&mut r))?;
+                                    let prompt = map_err!(decode_text(&mut r))?;
 
                                     let echo = map_err!(u8::decode(&mut r))? != 0;
                                     prompts.push(Prompt {
@@ -410,8 +410,8 @@ impl Session {
                                 *expect = auth::GssapiExpect::ErrTok;
                                 let major_status = map_err!(u32::decode(&mut r))?;
                                 let minor_status = map_err!(u32::decode(&mut r))?;
-                                let message = map_err!(String::decode(&mut r))?;
-                                let _language_tag = map_err!(String::decode(&mut r))?;
+                                let message = map_err!(decode_text(&mut r))?;
+                                let _language_tag = map_err!(decode_text(&mut r))?;
                                 map_err!(ensure_end(&r))?;
                                 warn!(
                                     "userauth_gssapi_error major={major_status} minor={minor_status}: {message}"
@@ -600,8 +600,8 @@ impl Session {
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 let reason_code = ChannelOpenFailure::from_u32(map_err!(u32::decode(&mut r))?)
                     .unwrap_or(ChannelOpenFailure::AdministrativelyProhibited);
-                let descr = map_err!(String::decode(&mut r))?;
-                let language = map_err!(String::decode(&mut r))?;
+                let descr = map_err!(decode_text(&mut r))?;
+                let language = map_err!(decode_text(&mut r))?;
                 map_err!(ensure_end(&r))?;
                 // Only valid for a channel the client opened that is not yet
                 // confirmed; an established channel must go through
@@ -731,8 +731,8 @@ impl Session {
                         let signal_name =
                             Sig::from_name(map_err!(String::decode(&mut r))?.as_str());
                         let core_dumped = map_err!(u8::decode(&mut r))? != 0;
-                        let error_message = map_err!(String::decode(&mut r))?;
-                        let lang_tag = map_err!(String::decode(&mut r))?;
+                        let error_message = map_err!(decode_text(&mut r))?;
+                        let lang_tag = map_err!(decode_text(&mut r))?;
                         map_err!(ensure_end(&r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
                             let _ = chan
