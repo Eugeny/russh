@@ -1679,8 +1679,8 @@ impl Session {
         self.common.disconnected = true;
 
         let reason_code = u32::decode(&mut r)?.try_into()?;
-        let message = String::decode(&mut r)?;
-        let lang_tag = String::decode(&mut r)?;
+        let message = crate::parsing::decode_text(&mut r)?;
+        let lang_tag = crate::parsing::decode_text(&mut r)?;
 
         Ok(RemoteDisconnectInfo {
             reason_code,
@@ -3275,6 +3275,181 @@ mod tests {
             replies.try_recv().is_err(),
             "malformed packet must not emit a reply"
         );
+    }
+
+    /// "Accès" in ISO 8859-1, and how the client is to read it.
+    const LATIN1: &[u8] = b"Acc\xe8s";
+    const LATIN1_READ: &str = "Acc\u{FFFD}s";
+
+    /// Records the texts that reach the handler.
+    #[derive(Default)]
+    struct TextHandler(Vec<String>);
+
+    impl Handler for TextHandler {
+        type Error = crate::Error;
+
+        async fn auth_banner(
+            &mut self,
+            banner: &str,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0.push(banner.to_owned());
+            Ok(())
+        }
+
+        async fn channel_open_failure(
+            &mut self,
+            _channel: ChannelId,
+            _reason: ChannelOpenFailure,
+            description: &str,
+            _language: &str,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0.push(description.to_owned());
+            Ok(())
+        }
+
+        async fn exit_signal(
+            &mut self,
+            _channel: ChannelId,
+            _signal_name: Sig,
+            _core_dumped: bool,
+            error_message: &str,
+            _lang_tag: &str,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.0.push(error_message.to_owned());
+            Ok(())
+        }
+    }
+
+    /// An authenticated session with one channel, confirmed by the server or not.
+    fn session_with_channel(confirmed: bool) -> (Session, ChannelId) {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.state = EncryptedState::Authenticated;
+        let id = enc.new_channel(1024, 1024);
+        enc.channels.get_mut(&id).unwrap().confirmed = confirmed;
+        (session, id)
+    }
+
+    #[tokio::test]
+    async fn banner_that_is_not_utf8_is_read_lossily() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        let mut handler = TextHandler::default();
+        let mut packet = vec![msg::USERAUTH_BANNER];
+        LATIN1.encode(&mut packet).unwrap();
+        "".encode(&mut packet).unwrap();
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert_eq!(handler.0, [LATIN1_READ]);
+    }
+
+    #[tokio::test]
+    async fn keyboard_interactive_texts_that_are_not_utf8_are_read_lossily() {
+        let (mut session, sender, mut replies) = keyboard_interactive_session();
+        let mut packet = vec![msg::USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK];
+        LATIN1.encode(&mut packet).unwrap(); // name
+        LATIN1.encode(&mut packet).unwrap(); // instructions
+        "".encode(&mut packet).unwrap();
+        1u32.encode(&mut packet).unwrap();
+        LATIN1.encode(&mut packet).unwrap(); // prompt
+        packet.push(0);
+        // The session waits for the responses before it returns.
+        sender
+            .send(Msg::AuthInfoResponse { responses: vec![] })
+            .await
+            .unwrap();
+        session
+            .process_packet(&mut TestHandler, &packet)
+            .await
+            .unwrap();
+        let Ok(Reply::AuthInfoRequest {
+            name,
+            instructions,
+            prompts,
+        }) = replies.try_recv()
+        else {
+            panic!("expected an info request");
+        };
+        assert_eq!(name, LATIN1_READ);
+        assert_eq!(instructions, LATIN1_READ);
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].prompt, LATIN1_READ);
+    }
+
+    #[tokio::test]
+    async fn gssapi_error_that_is_not_utf8_is_read_lossily() {
+        let (mut session, _sender, mut replies) = gssapi_session();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+            .await
+            .unwrap();
+        session
+            .handle_msg(Msg::AuthGssapiToken { token: vec![1] })
+            .unwrap();
+        let _ = replies.try_recv();
+        let mut packet = vec![msg::USERAUTH_GSSAPI_ERROR];
+        0u32.encode(&mut packet).unwrap();
+        0u32.encode(&mut packet).unwrap();
+        LATIN1.encode(&mut packet).unwrap();
+        "".encode(&mut packet).unwrap();
+        session
+            .process_packet(&mut TestHandler, &packet)
+            .await
+            .unwrap();
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiError {
+                error: auth::GssapiError::Status { message, .. }
+            }) if message == LATIN1_READ
+        ));
+    }
+
+    #[tokio::test]
+    async fn channel_open_failure_that_is_not_utf8_is_read_lossily() {
+        let (mut session, id) = session_with_channel(false);
+        let mut handler = TextHandler::default();
+        let mut packet = vec![msg::CHANNEL_OPEN_FAILURE];
+        id.encode(&mut packet).unwrap();
+        1u32.encode(&mut packet).unwrap();
+        LATIN1.encode(&mut packet).unwrap();
+        "".encode(&mut packet).unwrap();
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert_eq!(handler.0, [LATIN1_READ]);
+    }
+
+    #[tokio::test]
+    async fn exit_signal_message_that_is_not_utf8_is_read_lossily() {
+        let (mut session, id) = session_with_channel(true);
+        let mut handler = TextHandler::default();
+        let mut packet = vec![msg::CHANNEL_REQUEST];
+        id.encode(&mut packet).unwrap();
+        "exit-signal".encode(&mut packet).unwrap();
+        packet.push(0);
+        "KILL".encode(&mut packet).unwrap();
+        packet.push(0);
+        LATIN1.encode(&mut packet).unwrap();
+        "".encode(&mut packet).unwrap();
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert_eq!(handler.0, [LATIN1_READ]);
+    }
+
+    #[test]
+    fn disconnect_message_that_is_not_utf8_is_read_lossily() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        let mut buffer = vec![msg::DISCONNECT];
+        11u32.encode(&mut buffer).unwrap();
+        LATIN1.encode(&mut buffer).unwrap();
+        "".encode(&mut buffer).unwrap();
+        let packet = IncomingSshPacket {
+            buffer,
+            seqn: Wrapping(0),
+        };
+        let info = session.process_disconnect(&packet).unwrap();
+        assert!(matches!(
+            info.reason_code,
+            crate::Disconnect::ByApplication
+        ));
+        assert_eq!(info.message, LATIN1_READ);
     }
 
     #[cfg(feature = "flate2")]
