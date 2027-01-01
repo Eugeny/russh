@@ -110,6 +110,7 @@ mod compress {
 
     impl server::Handler for Server {
         type Error = super::Error;
+        type Data = ();
 
         async fn channel_open_session(
             &mut self,
@@ -299,6 +300,7 @@ mod channels {
 
         impl server::Handler for ServerHandle {
             type Error = crate::Error;
+            type Data = ();
 
             async fn auth_publickey(
                 &mut self,
@@ -370,6 +372,7 @@ mod channels {
 
         impl server::Handler for Server {
             type Error = crate::Error;
+            type Data = ();
 
             async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
                 Ok(Some("hello".into()))
@@ -426,6 +429,7 @@ mod channels {
 
         impl server::Handler for ServerHandle {
             type Error = crate::Error;
+            type Data = ();
 
             async fn auth_publickey(
                 &mut self,
@@ -488,6 +492,7 @@ mod channels {
 
         impl server::Handler for ServerHandle {
             type Error = crate::Error;
+            type Data = ();
 
             async fn auth_publickey(
                 &mut self,
@@ -574,6 +579,7 @@ mod channels {
 
         impl server::Handler for ServerHandle {
             type Error = crate::Error;
+            type Data = ();
 
             async fn auth_publickey(
                 &mut self,
@@ -660,6 +666,7 @@ mod channels {
 
         impl server::Handler for ServerHandle {
             type Error = crate::Error;
+            type Data = ();
 
             async fn auth_publickey(
                 &mut self,
@@ -742,6 +749,7 @@ mod channels {
 
         impl server::Handler for ServerHandle {
             type Error = crate::Error;
+            type Data = ();
 
             async fn auth_publickey(
                 &mut self,
@@ -853,6 +861,7 @@ mod channels {
 
         impl server::Handler for ServerHandle {
             type Error = crate::Error;
+            type Data = ();
 
             async fn auth_publickey(
                 &mut self,
@@ -983,6 +992,7 @@ mod server_kex_junk {
 
     impl server::Handler for Server {
         type Error = super::Error;
+        type Data = ();
     }
 }
 
@@ -1567,6 +1577,7 @@ pub(crate) mod raw_no_crypto {
 
     impl server::Handler for MalformedInputServer {
         type Error = Error;
+        type Data = ();
 
         async fn auth_none(&mut self, _user: &str) -> Result<server::Auth, Self::Error> {
             self.record("auth_none");
@@ -1770,6 +1781,7 @@ mod future_certificate {
 
             impl server::Handler for CertHandler {
                 type Error = crate::Error;
+                type Data = ();
 
                 async fn auth_publickey_offered(
                     &mut self,
@@ -1889,6 +1901,7 @@ mod rekey_under_load {
 
     impl server::Handler for Echo {
         type Error = crate::Error;
+        type Data = ();
 
         async fn auth_publickey(
             &mut self,
@@ -2016,6 +2029,7 @@ mod attached_server_session {
 
     impl server::Handler for NoAuth {
         type Error = crate::Error;
+        type Data = ();
     }
 
     #[tokio::test]

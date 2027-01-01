@@ -22,6 +22,7 @@ struct AcceptCertificates;
 
 impl server::Handler for AcceptCertificates {
     type Error = russh::Error;
+    type Data = ();
 
     async fn auth_openssh_certificate(
         &mut self,

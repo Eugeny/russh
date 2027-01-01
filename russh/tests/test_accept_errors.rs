@@ -15,6 +15,7 @@ struct TestServer;
 
 impl server::Handler for TestServer {
     type Error = russh::Error;
+    type Data = ();
 }
 
 impl server::Server for TestServer {
