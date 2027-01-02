@@ -2044,3 +2044,119 @@ mod attached_server_session {
         read.await.expect("stream still open").unwrap();
     }
 }
+
+mod cert_validity {
+    use std::sync::Arc;
+
+    use signature::Signer;
+    use ssh_encoding::Encode;
+    use ssh_key::{PrivateKey, certificate};
+
+    use crate::cert::PublicKeyOrCertificate;
+    use crate::keys::PrivateKeyWithHashAlg;
+    use crate::{client, server};
+
+    struct Server;
+    impl server::Handler for Server {
+        type Error = crate::Error;
+
+        async fn auth_openssh_certificate(
+            &mut self,
+            _user: &str,
+            _cert: &ssh_key::Certificate,
+        ) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+    }
+
+    struct Client;
+    impl client::Handler for Client {
+        type Error = crate::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _server_public_key: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    fn random_key() -> PrivateKey {
+        PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()
+    }
+
+    /// A user certificate with any validity bounds. `certificate::Builder`
+    /// refuses bounds above `i64::MAX`, so patch them in and sign again.
+    fn cert(
+        ca: &PrivateKey,
+        user: &PrivateKey,
+        valid_after: u64,
+        valid_before: u64,
+    ) -> ssh_key::Certificate {
+        const AFTER: u64 = 0x1111_1111;
+        const BEFORE: u64 = 0x2222_2222;
+        let mut builder = certificate::Builder::new_with_random_nonce(
+            &mut rand::rng(),
+            user.public_key(),
+            AFTER,
+            BEFORE,
+        )
+        .unwrap();
+        builder.cert_type(certificate::CertType::User).unwrap();
+        builder.valid_principal("user").unwrap();
+        let template = builder.sign(ca).unwrap();
+
+        let mut bytes = template.to_bytes().unwrap();
+        let signature_len = 4 + template.signature().encoded_len().unwrap();
+        bytes.truncate(bytes.len() - signature_len);
+        let bounds = [AFTER.to_be_bytes(), BEFORE.to_be_bytes()].concat();
+        let at = bytes.windows(16).position(|w| w == bounds).unwrap();
+        bytes[at..at + 8].copy_from_slice(&valid_after.to_be_bytes());
+        bytes[at + 8..at + 16].copy_from_slice(&valid_before.to_be_bytes());
+
+        let signature: ssh_key::Signature = ca.try_sign(&bytes).unwrap();
+        signature.encode_prefixed(&mut bytes).unwrap();
+        let cert = ssh_key::Certificate::from_bytes(&bytes).unwrap();
+        cert.verify_signature().unwrap();
+        cert
+    }
+
+    async fn accepted(valid_after: u64, valid_before: u64) -> bool {
+        let (ca, user) = (random_key(), random_key());
+        let cert = cert(&ca, &user, valid_after, valid_before);
+
+        let config = Arc::new(server::Config {
+            keys: vec![random_key()],
+            auth_rejection_time: std::time::Duration::ZERO,
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            server::run_stream(config, socket, Server)
+                .await
+                .unwrap()
+                .await
+        });
+
+        let mut session = client::connect(Default::default(), addr, Client)
+            .await
+            .unwrap();
+        let key = PrivateKeyWithHashAlg::new(Arc::new(user), None);
+        session
+            .authenticate_openssh_cert("user", key, cert)
+            .await
+            .unwrap()
+            .success()
+    }
+
+    #[tokio::test]
+    async fn server_enforces_validity_bounds() {
+        let huge = i64::MAX as u64 + 1;
+        assert!(accepted(0, u64::MAX).await);
+        assert!(accepted(0, huge).await);
+        assert!(!accepted(huge, u64::MAX).await);
+        assert!(!accepted(0, 1).await);
+    }
+}
