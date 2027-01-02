@@ -1246,16 +1246,15 @@ impl Encrypted {
                             return Ok(());
                         }
 
-                        // Validate certificate expiration. The bounds are None
-                        // for OpenSSH's "always valid" sentinels (PROTOCOL.certkeys),
-                        // which skips the corresponding check.
-                        let now = SystemTime::now();
-                        if cert.valid_after_time().map(|t| now < t).unwrap_or_default()
-                            || cert
-                                .valid_before_time()
-                                .map(|t| now > t)
-                                .unwrap_or_default()
-                        {
+                        // Validate the certificate's validity interval. Compare the
+                        // raw seconds: `valid_after_time()` returns None for values
+                        // that don't fit in `SystemTime`, which would skip the check.
+                        // The "always valid" sentinels (0 and u64::MAX) need no
+                        // special case.
+                        let now = SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        if now < cert.valid_after() || now >= cert.valid_before() {
                             warn!("Certificate is expired or not yet valid");
                             reject_auth_request(until, &mut self.write, auth_request).await?;
                             return Ok(());
